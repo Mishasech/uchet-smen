@@ -758,6 +758,98 @@
       };
     }
 
+
+    // Автоматические локальные резервные копии (не отправляются в облако).
+    const AUTO_BACKUP_DB = 'work_shift_auto_backup_v1';
+    const AUTO_BACKUP_STORE = 'snapshots';
+    const AUTO_BACKUP_PREF_KEY = 'work_shift_auto_backup_frequency_v1';
+    const AUTO_BACKUP_LAST_KEY = 'work_shift_auto_backup_last_v1';
+    let autoBackupDbPromise = null;
+    let autoBackupInProgress = false;
+
+    function getAutoBackupFrequency() {
+      return localStorage.getItem(AUTO_BACKUP_PREF_KEY) || '7';
+    }
+
+    function openAutoBackupDB() {
+      if (autoBackupDbPromise) return autoBackupDbPromise;
+      autoBackupDbPromise = new Promise((resolve, reject) => {
+        const req = indexedDB.open(AUTO_BACKUP_DB, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(AUTO_BACKUP_STORE)) {
+            const store = db.createObjectStore(AUTO_BACKUP_STORE, { keyPath: 'id' });
+            store.createIndex('createdAt', 'createdAt', { unique: false });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => { autoBackupDbPromise = null; reject(req.error); };
+      });
+      return autoBackupDbPromise;
+    }
+
+    async function maybeCreateAutomaticBackup(force = false) {
+      const frequency = getAutoBackupFrequency();
+      if (frequency === 'off' || autoBackupInProgress || !window.indexedDB) return;
+      const intervalMs = Number(frequency) * 24 * 60 * 60 * 1000;
+      const lastAt = Number(localStorage.getItem(AUTO_BACKUP_LAST_KEY)) || 0;
+      if (!force && Date.now() - lastAt < intervalMs) return;
+      autoBackupInProgress = true;
+      try {
+        const photos = await getAllPhotosFromDB();
+        const snapshot = {
+          id: `auto_${Date.now()}`,
+          createdAt: Date.now(),
+          payload: { ...appData, _backupVersion: 2, _exportedAt: new Date().toISOString(), photos }
+        };
+        const db = await openAutoBackupDB();
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(AUTO_BACKUP_STORE, 'readwrite');
+          const store = tx.objectStore(AUTO_BACKUP_STORE);
+          store.put(snapshot);
+          const req = store.getAll();
+          req.onsuccess = () => {
+            const old = (req.result || []).sort((a,b) => b.createdAt - a.createdAt).slice(2);
+            old.forEach(item => store.delete(item.id));
+          };
+          tx.oncomplete = resolve;
+          tx.onerror = () => reject(tx.error);
+        });
+        localStorage.setItem(AUTO_BACKUP_LAST_KEY, String(snapshot.createdAt));
+      } catch (err) {
+        console.warn('Не удалось создать автоматическую копию:', err);
+      } finally {
+        autoBackupInProgress = false;
+      }
+    }
+
+    async function restoreLatestAutomaticBackup() {
+      try {
+        const db = await openAutoBackupDB();
+        const snapshots = await new Promise((resolve, reject) => {
+          const tx = db.transaction(AUTO_BACKUP_STORE, 'readonly');
+          const req = tx.objectStore(AUTO_BACKUP_STORE).getAll();
+          req.onsuccess = () => resolve(req.result || []);
+          req.onerror = () => reject(req.error);
+        });
+        const latest = snapshots.sort((a,b) => b.createdAt - a.createdAt)[0];
+        if (!latest || !latest.payload) {
+          showToast('Автоматических копий пока нет');
+          return;
+        }
+        if (!confirm('Восстановить последнюю автоматическую копию? Текущие данные будут заменены.')) return;
+        appData = normalizeAppData(latest.payload);
+        saveAppData();
+        if (Array.isArray(latest.payload.photos)) await restorePhotosToDB(latest.payload.photos);
+        applyTheme();
+        closeModal();
+        navigateTo('shifts');
+        showToast('Автоматическая копия восстановлена');
+      } catch (err) {
+        showToast('Не удалось восстановить автоматическую копию');
+      }
+    }
+
     function loadAppData() {
       try {
         const saved = localStorage.getItem(STORAGE_KEY);
@@ -775,6 +867,7 @@
     function saveAppData() {
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(appData));
+        maybeCreateAutomaticBackup(false);
       } catch (e) {
         console.warn('Не удалось сохранить данные в localStorage:', e);
       }
@@ -1646,6 +1739,20 @@
               </button>
             </div>
           </div>
+
+          <div class="bg-indigo-50 dark:bg-indigo-950/30 rounded-2xl p-3.5 border border-indigo-200 dark:border-indigo-900 space-y-2.5">
+            <div class="text-xs font-extrabold uppercase tracking-wider text-indigo-700 dark:text-indigo-300">Автоматическая копия</div>
+            <p class="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">Приложение будет создавать локальную копию смен, финансов и фотографий с выбранной периодичностью. Хранятся две последние копии на этом телефоне.</p>
+            <label class="block text-xs font-semibold text-slate-600 dark:text-slate-300" for="auto-backup-frequency">Как часто создавать копию</label>
+            <select id="auto-backup-frequency" data-change="auto-backup-frequency" class="w-full min-w-0 px-3 py-2.5 rounded-xl bg-white dark:bg-slate-800 border border-indigo-200 dark:border-slate-700 text-sm font-bold">
+              <option value="off" ${getAutoBackupFrequency() === 'off' ? 'selected' : ''}>Выключено</option>
+              <option value="1" ${getAutoBackupFrequency() === '1' ? 'selected' : ''}>Каждый день</option>
+              <option value="7" ${getAutoBackupFrequency() === '7' ? 'selected' : ''}>Раз в неделю</option>
+              <option value="30" ${getAutoBackupFrequency() === '30' ? 'selected' : ''}>Раз в месяц</option>
+            </select>
+            <button type="button" data-action="restore-auto-backup" class="w-full py-2.5 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-bold active:scale-[0.98] transition">Восстановить последнюю копию</button>
+            <p class="text-[11px] text-slate-500 dark:text-slate-400">Важно: копия хранится в памяти браузера этого телефона и не защитит при потере или сбросе телефона. Для переноса и внешней защиты используйте «Файл с фото».</p>
+          </div>
         </div>
       `);
     }
@@ -2474,7 +2581,7 @@
             <div class="text-sm font-extrabold truncate">${escapeHtml(order.name || 'Заявка')}</div>
 
             <button type="button" data-action="copy-order-report" data-order-id="${escapeHtml(order.id)}"
-              class="px-3 py-1.5 rounded-full bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-300 text-xs font-bold flex items-center gap-1 active:scale-95 transition">
+              class="px-2.5 py-1.5 rounded-full bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300 text-[11px] font-semibold flex items-center gap-1 active:scale-95 transition">
               <span>📋 Текст</span>
             </button>
           </header>
@@ -2482,17 +2589,17 @@
           <div class="flex-1 px-4 pt-2 pb-6 space-y-3">
             <!-- Имя заявки и Номер договора -->
             <div class="bg-white dark:bg-slate-800 rounded-2xl p-3.5 border border-slate-200/80 dark:border-slate-700/80 space-y-3">
-              <div class="flex items-center justify-between gap-3">
-                <label class="text-xs font-bold text-slate-500 dark:text-slate-400 shrink-0">Имя заявки</label>
+              <div class="grid grid-cols-[minmax(0,auto)_minmax(0,1fr)] items-center gap-2">
+                <label class="text-xs font-bold text-slate-500 dark:text-slate-400">Имя заявки</label>
                 <input type="text" value="${escapeHtml(order.name || '')}" data-order-field="name"
-                  class="flex-1 text-right font-extrabold text-base bg-transparent focus:outline-none" />
+                  class="w-full min-w-0 max-w-full box-border text-right font-bold text-sm bg-transparent focus:outline-none" />
               </div>
               <div class="border-t border-slate-100 dark:border-slate-700"></div>
-              <div class="flex items-center justify-between gap-3">
-                <label class="text-xs font-bold text-slate-500 dark:text-slate-400 shrink-0">Номер договора</label>
+              <div class="grid grid-cols-[minmax(0,auto)_minmax(0,1fr)] items-center gap-2">
+                <label class="text-xs font-bold text-slate-500 dark:text-slate-400">Номер договора</label>
                 <input type="text" inputmode="numeric" value="${escapeHtml(order.contract || '')}" placeholder="Введите номер"
                   data-order-field="contract"
-                  class="flex-1 text-right font-extrabold text-base bg-transparent focus:outline-none" />
+                  class="w-full min-w-0 max-w-full box-border text-right font-bold text-sm bg-transparent focus:outline-none" />
               </div>
             </div>
 
@@ -2526,7 +2633,7 @@
                 <div class="px-3.5 pb-3.5 border-t border-slate-100 dark:border-slate-700 pt-2.5">
                   <textarea rows="2" placeholder="Введите адрес объекта..."
                     data-order-field="address"
-                    class="w-full p-3 rounded-xl bg-slate-50 dark:bg-slate-700/70 border border-slate-200 dark:border-slate-600 text-sm font-medium focus:outline-none focus:ring-2 resize-none">${escapeHtml(order.address || '')}</textarea>
+                    class="block w-full min-w-0 max-w-full box-border p-3 rounded-xl bg-slate-50 dark:bg-slate-700/70 border border-slate-200 dark:border-slate-600 text-sm font-medium focus:outline-none focus:ring-2 resize-y whitespace-pre-wrap break-words">${escapeHtml(order.address || '')}</textarea>
                 </div>
               ` : ''}
             </div>
@@ -2547,7 +2654,7 @@
                 <div class="px-3.5 pb-3.5 border-t border-slate-100 dark:border-slate-700 pt-2.5">
                   <textarea rows="4" placeholder="Вставьте текст заявки..."
                     data-order-field="text"
-                    class="w-full p-3 rounded-xl bg-slate-50 dark:bg-slate-700/70 border border-slate-200 dark:border-slate-600 text-sm focus:outline-none focus:ring-2 resize-none">${escapeHtml(order.text || '')}</textarea>
+                    class="block w-full min-w-0 max-w-full box-border p-3 rounded-xl bg-slate-50 dark:bg-slate-700/70 border border-slate-200 dark:border-slate-600 text-sm focus:outline-none focus:ring-2 resize-y whitespace-pre-wrap break-words">${escapeHtml(order.text || '')}</textarea>
                 </div>
               ` : ''}
             </div>
@@ -2649,7 +2756,7 @@
               <label class="block text-xs font-bold uppercase tracking-wider text-slate-400 mb-2">Комментарий</label>
               <textarea rows="3" placeholder="Комментарий по заявке..."
                 data-order-field="comment"
-                class="w-full p-3 rounded-xl bg-slate-50 dark:bg-slate-700/70 border border-slate-200 dark:border-slate-600 text-sm focus:outline-none focus:ring-2 resize-none">${escapeHtml(order.comment || '')}</textarea>
+                class="block w-full min-w-0 max-w-full box-border p-3 rounded-xl bg-slate-50 dark:bg-slate-700/70 border border-slate-200 dark:border-slate-600 text-sm focus:outline-none focus:ring-2 resize-y whitespace-pre-wrap break-words">${escapeHtml(order.comment || '')}</textarea>
             </div>
 
             <!-- Фотоотчёт по заявке -->
@@ -2672,7 +2779,7 @@
                 </button>
 
                 <button type="button" data-action="add-photo-gallery"
-                  class="py-2.5 px-3 rounded-xl bg-slate-50 dark:bg-slate-700/70 hover:bg-slate-100 border border-slate-200 dark:border-slate-600 text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center justify-center gap-1.5 active:scale-95 transition">
+                  class="py-3 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 border border-indigo-600 text-sm font-extrabold text-white shadow-md shadow-indigo-600/25 flex items-center justify-center gap-1.5 active:scale-95 transition">
                   <svg class="w-4 h-4 text-indigo-600 dark:text-indigo-400" fill="none" stroke="currentColor" stroke-width="2.1" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
                   </svg>
@@ -2691,7 +2798,7 @@
               </button>
 
               <button type="button" data-action="share-order-telegram" data-order-id="${escapeHtml(order.id)}"
-                class="py-3.5 px-3 rounded-2xl bg-sky-600 hover:bg-sky-700 text-white font-bold text-sm shadow-lg shadow-sky-600/25 active:scale-[0.98] transition flex items-center justify-center gap-1.5">
+                class="py-3.5 px-3 rounded-2xl bg-sky-600 hover:bg-sky-700 text-white font-extrabold text-sm shadow-lg shadow-sky-600/35 ring-2 ring-sky-300/60 dark:ring-sky-500/40 active:scale-[0.98] transition flex items-center justify-center gap-1.5">
                 <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
                   <path stroke-linecap="round" stroke-linejoin="round" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8" />
                 </svg>
@@ -2971,23 +3078,23 @@
             <!-- Основные показатели: ЗП, Аванс, Наличка, Бензин -->
             <div class="bg-white dark:bg-slate-800 rounded-2xl p-4 border border-slate-200/80 dark:border-slate-700/80 shadow-xs space-y-3.5">
               <div class="flex items-baseline justify-between">
-                <span class="text-xl font-extrabold">ЗП</span>
-                <span class="text-2xl font-extrabold text-emerald-600 dark:text-emerald-400">${formatMoney(fin.totalSalary)} ₽</span>
+                <span class="text-sm font-semibold text-slate-500 dark:text-slate-400">ЗП</span>
+                <span class="text-3xl font-black tracking-tight text-emerald-600 dark:text-emerald-400">${formatMoney(fin.totalSalary)} ₽</span>
               </div>
 
               <div class="border-t border-slate-100 dark:border-slate-700"></div>
 
               <div class="flex items-baseline justify-between">
-                <span class="text-xl font-extrabold">Аванс</span>
-                <span class="text-2xl font-extrabold text-amber-500">${formatMoney(fin.advance)} ₽</span>
+                <span class="text-sm font-semibold text-slate-500 dark:text-slate-400">Аванс</span>
+                <span class="text-3xl font-black tracking-tight text-amber-500">${formatMoney(fin.advance)} ₽</span>
               </div>
 
               <div class="border-t border-slate-100 dark:border-slate-700"></div>
 
               <div>
                 <div class="flex items-baseline justify-between">
-                  <span class="text-xl font-extrabold">Наличка</span>
-                  <span class="text-2xl font-extrabold text-blue-600 dark:text-blue-400">${formatMoney(fin.cash)} ₽</span>
+                  <span class="text-sm font-semibold text-slate-500 dark:text-slate-400">Наличка</span>
+                  <span class="text-3xl font-black tracking-tight text-blue-600 dark:text-blue-400">${formatMoney(fin.cash)} ₽</span>
                 </div>
                 <div class="text-[11px] text-slate-400 mt-1">
                   По заявкам: ${formatMoney(fin.cashFromOrders)} ₽
@@ -3011,12 +3118,12 @@
             <!-- Кнопки действий: Средняя цена за бензин и + Добавить -->
             <div class="grid grid-cols-2 gap-2.5">
               <button type="button" data-action="open-fuel-modal"
-                class="py-3 px-3 rounded-2xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-extrabold text-slate-700 dark:text-slate-200 active:scale-[0.98] transition">
-                ⛽ Цена за бензин (${fin.fuelPrice} ₽)
+                class="min-w-0 min-h-12 py-3.5 px-2.5 rounded-2xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-sm font-bold text-slate-700 dark:text-slate-200 active:scale-[0.98] transition leading-tight">
+                ⛽ Бензин · ${fin.fuelPrice} ₽/л
               </button>
 
               <button type="button" data-action="open-fin-add-modal"
-                class="py-3 px-3 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-bold shadow-md shadow-blue-600/25 active:scale-[0.98] transition">
+                class="min-w-0 min-h-12 py-3.5 px-3 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-bold shadow-md shadow-blue-600/25 active:scale-[0.98] transition">
                 + Добавить
               </button>
             </div>
@@ -3250,6 +3357,11 @@
 
         case 'export-backup': {
           exportBackupJson();
+          break;
+        }
+
+        case 'restore-auto-backup': {
+          restoreLatestAutomaticBackup();
           break;
         }
 
@@ -3818,6 +3930,18 @@
       const target = e.target;
       const changeType = target.getAttribute('data-change');
 
+      if (changeType === 'auto-backup-frequency') {
+        localStorage.setItem(AUTO_BACKUP_PREF_KEY, target.value);
+        if (target.value !== 'off') {
+          localStorage.removeItem(AUTO_BACKUP_LAST_KEY);
+          maybeCreateAutomaticBackup(true);
+          showToast('Автоматические копии включены');
+        } else {
+          showToast('Автоматические копии выключены');
+        }
+        return;
+      }
+
       if (changeType === 'shift-date') {
         const store = getEmployeeStore();
         const shift = store.shifts.find(s => s.id === uiState.activeShiftId);
@@ -3884,7 +4008,7 @@
           target.value = '';
           render();
           if (addedCount > 0) {
-            openSaveToGalleryModal(orderId, addedPhotoIds);
+            showToast(`Добавлено фото: ${addedCount}`);
           } else {
             showToast('Не удалось прикрепить фото');
           }
@@ -3899,6 +4023,7 @@
       requestPersistentStorage();
       applyTheme();
       navigateTo('shifts');
+      maybeCreateAutomaticBackup(false);
     }
 
     if (document.readyState === 'loading') {
