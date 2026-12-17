@@ -871,14 +871,27 @@
       border-color: var(--blue);
       color: #ffffff;
     }
+    .cal-day.is-idle {
+      background: rgba(245, 158, 11, 0.16);
+      border-color: rgba(217, 119, 6, 0.38);
+      color: #92400e;
+    }
+    html.dark .cal-day.is-idle {
+      background: rgba(245, 158, 11, 0.14);
+      border-color: rgba(245, 158, 11, 0.32);
+      color: #fcd34d;
+    }
     .cal-day.is-off {
       background: var(--bg-card-soft);
       border-color: var(--border-main);
       color: var(--text-muted);
     }
-    .cal-day.is-today:not(.is-shift) {
+    .cal-day.is-today:not(.is-shift):not(.is-idle) {
       border-color: var(--blue);
       color: var(--blue-text);
+    }
+    .cal-day.is-today.is-idle {
+      border-color: var(--amber);
     }
     .cal-day.is-selected {
       box-shadow: 0 0 0 2px var(--bg-app), 0 0 0 4px var(--blue);
@@ -2356,7 +2369,9 @@
         if (src.scheduleDays && typeof src.scheduleDays === 'object') {
           Object.entries(src.scheduleDays).forEach(([day, info]) => {
             if (!info || typeof info !== 'object') return;
-            const normalizedKind = info.kind === 'shift' ? 'shift' : (info.kind === 'off' ? 'off' : '');
+            const normalizedKind = info.kind === 'shift'
+              ? 'shift'
+              : (info.kind === 'idle' ? 'idle' : (info.kind === 'off' ? 'off' : ''));
             if (normalizedKind || info.note) {
               cleanedSchedule[day] = { kind: normalizedKind || 'off', note: info.note || '' };
             }
@@ -4595,12 +4610,14 @@
       store.shifts.forEach(s => { if (s.date) shiftsByDate[s.date] = s; });
 
       let plannedShiftsCount = 0;
-      let offDaysCount = 0;
-      Object.entries(store.scheduleDays || {}).forEach(([d, info]) => {
-        if (!d.startsWith(monthKey) || !info) return;
-        if (info.kind === 'shift') plannedShiftsCount++;
-        else if (info.kind === 'off') offDaysCount++;
-      });
+      let idleDaysCount = 0;
+      for (let day = 1; day <= daysInMonth; day++) {
+        const iso = `${year}-${String(monthIdx + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+        const kind = store.scheduleDays[iso]?.kind;
+        if (kind === 'shift') plannedShiftsCount++;
+        else if (kind === 'idle') idleDaysCount++;
+      }
+      const offDaysCount = Math.max(0, daysInMonth - plannedShiftsCount - idleDaysCount);
 
       const cells = [];
       for (let i = 0; i < startWeekday; i++) cells.push('<div></div>');
@@ -4611,15 +4628,17 @@
         const isSelected = iso === uiState.scheduleSelectedDate;
         const isToday = iso === todayIso;
         const isShift = sched?.kind === 'shift';
-        const isOff = sched?.kind === 'off';
+        const isIdle = sched?.kind === 'idle';
+        const isOff = !isShift && !isIdle;
 
         let dotColor = 'transparent';
         if (isShift) dotColor = actualShift ? '#6ee7b7' : 'rgba(255,255,255,0.75)';
+        else if (isIdle) dotColor = actualShift ? '#10b981' : '#f59e0b';
         else if (actualShift) dotColor = '#10b981';
 
         cells.push(`
           <button type="button" data-action="toggle-schedule-day" data-date="${iso}"
-            class="cal-day ${isShift ? 'is-shift' : (isOff ? 'is-off' : '')} ${isToday && !isShift ? 'is-today' : ''} ${isSelected ? 'is-selected' : ''}">
+            class="cal-day ${isShift ? 'is-shift' : (isIdle ? 'is-idle' : (isOff ? 'is-off' : ''))} ${isToday && !isShift ? 'is-today' : ''} ${isSelected ? 'is-selected' : ''}">
             <span style="font-size: 13.5px; font-weight: 800; line-height: 1;">${day}</span>
             <span class="cal-dot" style="background: ${dotColor};"></span>
           </button>
@@ -4628,6 +4647,9 @@
 
       const selDate = uiState.scheduleSelectedDate || todayIso;
       const selSched = store.scheduleDays[selDate] || { kind: '', note: '' };
+      const selIsShift = selSched.kind === 'shift';
+      const selIsIdle = selSched.kind === 'idle';
+      const selIsOff = !selIsShift && !selIsIdle;
       const selActualShift = shiftsByDate[selDate];
       const historyBack = renderHistoryBackButton();
 
@@ -4644,14 +4666,18 @@
               </button>
             </div>
 
-            <div class="grid grid-cols-2 gap-2" style="margin-top: 12px;">
-              <div class="card-soft flex items-center justify-between" style="padding: 9px 12px;">
-                <span class="text-muted" style="font-size: 12px; font-weight: 600;">Смены</span>
-                <span class="text-blue" style="font-size: 15px; font-weight: 800;">${plannedShiftsCount}</span>
+            <div class="grid grid-cols-3" style="gap: 6px; margin-top: 12px;">
+              <div class="card-soft flex items-center justify-between" style="padding: 8px 9px; gap: 4px;">
+                <span class="text-muted truncate" style="font-size: 11px; font-weight: 600;">Смены</span>
+                <span class="text-blue shrink-0" style="font-size: 14.5px; font-weight: 800; font-variant-numeric: tabular-nums;">${plannedShiftsCount}</span>
               </div>
-              <div class="card-soft flex items-center justify-between" style="padding: 9px 12px;">
-                <span class="text-muted" style="font-size: 12px; font-weight: 600;">Выходные</span>
-                <span class="text-secondary" style="font-size: 15px; font-weight: 800;">${offDaysCount}</span>
+              <div class="card-soft flex items-center justify-between" style="padding: 8px 9px; gap: 4px;">
+                <span class="text-muted truncate" style="font-size: 11px; font-weight: 600;">Простой</span>
+                <span class="text-amber shrink-0" style="font-size: 14.5px; font-weight: 800; font-variant-numeric: tabular-nums;">${idleDaysCount}</span>
+              </div>
+              <div class="card-soft flex items-center justify-between" style="padding: 8px 9px; gap: 4px;">
+                <span class="text-muted truncate" style="font-size: 11px; font-weight: 600;">Выходные</span>
+                <span class="text-secondary shrink-0" style="font-size: 14.5px; font-weight: 800; font-variant-numeric: tabular-nums;">${offDaysCount}</span>
               </div>
             </div>
 
@@ -4691,14 +4717,14 @@
               </div>
 
               <div class="grid grid-cols-3 gap-2">
-                <button type="button" data-action="set-sched-kind" data-kind="shift" class="btn" style="padding: 9px 6px; font-size: 12.5px; border-radius: 12px; ${selSched.kind === 'shift' ? 'background: var(--blue); color: #ffffff;' : 'background: var(--bg-card-soft); border: 1px solid var(--border-main); color: var(--text-secondary);'}">
+                <button type="button" data-action="set-sched-kind" data-kind="shift" class="btn" style="padding: 9px 6px; font-size: 12.5px; border-radius: 12px; ${selIsShift ? 'background: var(--blue); color: #ffffff;' : 'background: var(--bg-card-soft); border: 1px solid var(--border-main); color: var(--text-secondary);'}">
                   Смена
                 </button>
-                <button type="button" data-action="set-sched-kind" data-kind="off" class="btn" style="padding: 9px 6px; font-size: 12.5px; border-radius: 12px; ${selSched.kind === 'off' ? 'background: var(--text-main); color: var(--bg-card);' : 'background: var(--bg-card-soft); border: 1px solid var(--border-main); color: var(--text-secondary);'}">
-                  Выходной
+                <button type="button" data-action="set-sched-kind" data-kind="idle" class="btn" style="padding: 9px 6px; font-size: 12.5px; border-radius: 12px; ${selIsIdle ? 'background: rgba(245, 158, 11, 0.2); border: 1px solid rgba(245, 158, 11, 0.45); color: var(--amber-text);' : 'background: var(--bg-card-soft); border: 1px solid var(--border-main); color: var(--text-secondary);'}">
+                  Простой
                 </button>
-                <button type="button" data-action="set-sched-kind" data-kind="clear" class="btn btn-soft" style="padding: 9px 6px; font-size: 12.5px; border-radius: 12px;">
-                  Очистить
+                <button type="button" data-action="set-sched-kind" data-kind="off" class="btn" style="padding: 9px 6px; font-size: 12.5px; border-radius: 12px; ${selIsOff ? 'background: var(--text-main); color: var(--bg-card);' : 'background: var(--bg-card-soft); border: 1px solid var(--border-main); color: var(--text-secondary);'}">
+                  Выходной
                 </button>
               </div>
 
@@ -5586,8 +5612,12 @@
           const kind = target.getAttribute('data-kind');
           const iso = uiState.scheduleSelectedDate || getTodayISO();
           const curNote = store.scheduleDays[iso]?.note || '';
-          if (kind === 'clear') delete store.scheduleDays[iso];
-          else if (kind === 'shift' || kind === 'off') store.scheduleDays[iso] = { kind, note: curNote };
+          if (kind === 'clear' || kind === 'off') {
+            if (curNote) store.scheduleDays[iso] = { kind: 'off', note: curNote };
+            else delete store.scheduleDays[iso];
+          } else if (kind === 'shift' || kind === 'idle') {
+            store.scheduleDays[iso] = { kind, note: curNote };
+          }
           saveAppData();
           render();
           break;
@@ -5742,8 +5772,8 @@
         const iso = uiState.scheduleSelectedDate || getTodayISO();
         const curKind = store.scheduleDays[iso]?.kind || '';
         const text = el.value;
-        if (!text && !curKind) delete store.scheduleDays[iso];
-        else store.scheduleDays[iso] = { kind: curKind || 'shift', note: text };
+        if (!text && (!curKind || curKind === 'off')) delete store.scheduleDays[iso];
+        else store.scheduleDays[iso] = { kind: curKind || 'off', note: text };
         saveAppData();
         return;
       }
