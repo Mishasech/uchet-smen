@@ -1,5 +1,5 @@
-// При каждом следующем обновлении на GitHub Pages увеличивайте номер версии (v5 -> v6 и т. д.)
-const CACHE_NAME = 'uchet-smen-v5';
+// При каждом следующем обновлении на GitHub Pages увеличивайте номер версии (v6 -> v7 и т. д.)
+const CACHE_NAME = 'uchet-smen-v6';
 
 const CORE_ASSETS = [
   './',

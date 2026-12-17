@@ -380,6 +380,13 @@
       padding: 12px;
     }
 
+    .card-amber {
+      background: var(--amber-soft);
+      border: 1px solid var(--amber-border);
+      border-radius: 16px;
+      padding: 12px;
+    }
+
     .divider {
       height: 1px;
       background: var(--border-soft);
@@ -387,6 +394,53 @@
     }
     html.dark .divider {
       background: var(--border-main);
+    }
+
+    /* Баннер-напоминание о выгрузке в облако */
+    .cloud-reminder-banner {
+      margin-top: 12px;
+      padding: 10px 11px;
+      border-radius: 15px;
+      background: var(--amber-soft);
+      border: 1px solid var(--amber-border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .cloud-reminder-dot {
+      position: absolute;
+      top: 6px;
+      right: 6px;
+      width: 9px;
+      height: 9px;
+      border-radius: 9999px;
+      background: #d97706;
+      border: 2px solid var(--bg-app);
+      pointer-events: none;
+    }
+
+    .cloud-action-btn {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      text-align: left;
+      padding: 13px 14px;
+      border-radius: 16px;
+      transition: transform 0.1s ease, opacity 0.15s ease;
+    }
+    .cloud-action-btn:active { transform: scale(0.98); }
+
+    .cloud-action-icon {
+      width: 36px;
+      height: 36px;
+      border-radius: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
     }
 
     /* Заголовки и текст */
@@ -1326,8 +1380,8 @@
       </div>
     </nav>
 
-    <!-- Скрытые поля выбора файлов -->
-    <input id="backup-file-input" type="file" accept=".json,application/json" data-change="backup-file" class="hidden">
+    <!-- Скрытые поля выбора файлов (.txt добавлен для копий, отправленных через меню «Поделиться» на Android) -->
+    <input id="backup-file-input" type="file" accept=".json,.txt,application/json,text/plain" data-change="backup-file" class="hidden">
     <input id="order-photo-camera-input" type="file" accept="image/*" capture="environment" data-change="order-photo-file" class="hidden">
     <input id="order-photo-gallery-input" type="file" accept="image/*" multiple data-change="order-photo-file" class="hidden">
 
@@ -1348,6 +1402,8 @@
     const AUTO_BACKUP_PREF_KEY = 'work_shift_auto_backup_frequency_v1';
     const AUTO_BACKUP_LAST_KEY = 'work_shift_auto_backup_last_v1';
     const LAST_EXTERNAL_BACKUP_KEY = 'work_shift_last_external_backup_v1';
+    const CLOUD_REMINDER_PREF_KEY = 'work_shift_cloud_reminder_frequency_v1';
+    const CLOUD_REMINDER_SNOOZE_KEY = 'work_shift_cloud_reminder_snooze_v1';
     const XLSX_CDN_URL = 'https://cdn.jsdelivr.net/npm/xlsx-js-style@1.2.0/dist/xlsx.bundle.js';
 
     const orderPhotosCache = {};
@@ -1357,6 +1413,8 @@
     let autoBackupDbPromise = null;
     let autoBackupInProgress = false;
     let autoBackupListCache = [];
+    let cloudBackupCache = null;
+    let cloudBackupBuildSeq = 0;
     let shareInFlight = false;
     let pendingConfirmAction = null;
     let toastTimer = null;
@@ -1914,9 +1972,64 @@
       showToast('Фото загружены на устройство');
     }
 
-    // Автоматические локальные резервные копии и страховочные снимки
+    // Автоматические локальные резервные копии и напоминания о выгрузке в облако
     function getAutoBackupFrequency() {
       return safeStorageGet(AUTO_BACKUP_PREF_KEY) || '7';
+    }
+
+    function getCloudReminderFrequency() {
+      return safeStorageGet(CLOUD_REMINDER_PREF_KEY) || '7';
+    }
+
+    function getCloudReminderOptionsHtml(selected) {
+      const opts = [
+        { value: 'off', label: 'Выключено' },
+        { value: '1', label: 'Каждый день' },
+        { value: '3', label: 'Каждые 3 дня' },
+        { value: '7', label: 'Раз в неделю' },
+        { value: '14', label: 'Раз в 2 недели' },
+        { value: '30', label: 'Раз в месяц' }
+      ];
+      return opts.map(o => `<option value="${o.value}" ${selected === o.value ? 'selected' : ''}>${o.label}</option>`).join('');
+    }
+
+    function getCloudReminderStatus() {
+      const freq = getCloudReminderFrequency();
+      const lastAt = Number(safeStorageGet(LAST_EXTERNAL_BACKUP_KEY)) || 0;
+      const snoozeUntil = Number(safeStorageGet(CLOUD_REMINDER_SNOOZE_KEY)) || 0;
+      const snoozed = snoozeUntil > Date.now();
+      const never = lastAt === 0;
+      const daysSince = never ? null : Math.floor(Math.max(0, Date.now() - lastAt) / 86400000);
+
+      if (freq === 'off') {
+        return {
+          freq,
+          lastAt,
+          due: false,
+          visible: false,
+          snoozed,
+          never,
+          daysSince,
+          subtitle: never ? 'Выгрузка ещё не делалась' : `Последняя выгрузка: ${formatDateTimeShort(lastAt)}`
+        };
+      }
+
+      const intervalMs = (Number(freq) || 7) * 86400000;
+      const elapsedMs = never ? Infinity : Math.max(0, Date.now() - lastAt);
+      const due = never || elapsedMs >= intervalMs;
+      const subtitle = never
+        ? 'Копия в облако ещё не выгружалась'
+        : (daysSince === 0
+          ? 'Пора обновить копию в облаке'
+          : `Прошло ${pluralizeDays(daysSince)} с последней выгрузки`);
+
+      return { freq, lastAt, due, visible: due && !snoozed, snoozed, never, daysSince, subtitle };
+    }
+
+    function markExternalBackupDone(toastMsg) {
+      safeStorageSetStatus(LAST_EXTERNAL_BACKUP_KEY, String(Date.now()));
+      try { localStorage.removeItem(CLOUD_REMINDER_SNOOZE_KEY); } catch (e) {}
+      if (toastMsg) showToast(toastMsg);
     }
 
     function openAutoBackupDB() {
@@ -2035,7 +2148,6 @@
     }
 
     async function executeValidatedRestore(rawPayload, validation, sourceLabel) {
-      // Создаём страховочную копию перед заменой рабочих данных
       if (!corruptedBootInfo) {
         await createSnapshotBackup('safety');
       }
@@ -2449,7 +2561,6 @@
           raw: read.value,
           savedKey: savedBackup.ok ? emergencyKey : null
         };
-        // Исходный STORAGE_KEY не перезаписываем молча демо-данными
         return createDemoState();
       }
     }
@@ -2473,7 +2584,7 @@
           lastSaveWarnAt = now;
           showToast(
             res.isQuota
-              ? '⚠ Память браузера заполнена! Сохранение не выполнено — скачайте копию .json'
+              ? '⚠ Память браузера заполнена! Сохранение не выполнено — выгрузите копию в облако'
               : '⚠ Не удалось сохранить данные в браузере!'
           );
         }
@@ -2565,6 +2676,12 @@
       return val.toLocaleString('ru-RU');
     }
 
+    function formatFileSize(bytes) {
+      const b = Number(bytes) || 0;
+      if (b < 1024 * 1024) return `${Math.max(1, Math.round(b / 1024))} КБ`;
+      return `${(b / (1024 * 1024)).toFixed(1)} МБ`;
+    }
+
     function formatDateHuman(isoDate) {
       if (!isoDate || !isoDate.includes('-')) return isoDate || '';
       const [y, m, d] = isoDate.split('-');
@@ -2628,6 +2745,15 @@
       return `${count} смен`;
     }
 
+    function pluralizeDays(count) {
+      const abs = Math.abs(count) % 100;
+      const last = abs % 10;
+      if (abs > 10 && abs < 20) return `${count} дней`;
+      if (last === 1) return `${count} день`;
+      if (last >= 2 && last <= 4) return `${count} дня`;
+      return `${count} дней`;
+    }
+
     function calcOrderTotal(order) {
       const conn = Number(order.connCost) || 0;
       const callout = order.type === 'Обращение' ? (Number(order.calloutCost) || 0) : 0;
@@ -2638,7 +2764,6 @@
       return conn + callout + extraWork + extraEquip + tariffCash + tariffLk;
     }
 
-    // Стоимость выезда при типе «Обращение» считается в ЗП как доп. работа (35%); расход вычитается только из бонуса за оборудование
     function calcOrderSalary(order) {
       const base = order.type === 'Обращение' ? 800 : 2400;
       const callout = order.type === 'Обращение' ? (Number(order.calloutCost) || 0) : 0;
@@ -2757,7 +2882,6 @@
       return lines.join('\n').trim();
     }
 
-    // Поиск заявок по номеру договора, координатам, адресу, тексту и комментарию
     function getFilteredSearchItems() {
       const store = getEmployeeStore();
       const q = (uiState.searchQuery || '').trim().toLowerCase();
@@ -2933,6 +3057,8 @@
 
     function closeModal() {
       pendingConfirmAction = null;
+      cloudBackupCache = null;
+      cloudBackupBuildSeq++;
       const root = document.getElementById('modal-root');
       if (!root) return;
       root.classList.add('hidden');
@@ -3086,7 +3212,7 @@
     }
 
     // =========================================================================
-    // 4. МОДАЛЬНЫЕ ОКНА (СОТРУДНИКИ, ТИП ЗАЯВКИ, ДАТА, ФИНАНСЫ, ПЕРЕНОС)
+    // 4. МОДАЛЬНЫЕ ОКНА (СОТРУДНИКИ, ТИП ЗАЯВКИ, ДАТА, ФИНАНСЫ, ОБЛАКО, ПЕРЕНОС)
     // =========================================================================
     function openEmployeeModal() {
       uiState.menuOpen = false;
@@ -3357,6 +3483,315 @@
       `);
     }
 
+    async function buildBackupArchive() {
+      const photosRes = await getAllPhotosFromDBWithStatus();
+      const allPhotos = collectAllPhotosIncludingMemory(photosRes.photos);
+      let shiftsCount = 0;
+      let ordersCount = 0;
+      appData.employees.forEach(emp => {
+        const st = appData.dataByEmployee[emp.id];
+        if (st && Array.isArray(st.shifts)) {
+          shiftsCount += st.shifts.length;
+          st.shifts.forEach(s => {
+            ordersCount += (s.orders || []).length;
+          });
+        }
+      });
+
+      const payload = {
+        ...appData,
+        _backupVersion: 2,
+        _exportedAt: new Date().toISOString(),
+        photos: allPhotos
+      };
+      const jsonStr = JSON.stringify(payload);
+      const fileName = `backup_smeny_${getTodayISO()}.json`;
+      const blob = new Blob([jsonStr], { type: 'application/json' });
+
+      let file = null;
+      let canShareJson = false;
+      let canShareTxt = false;
+      let jsonFallbackFile = null;
+
+      try {
+        file = new File([blob], fileName, { type: 'application/json' });
+        canShareJson = canShareFilesSafe([file]);
+      } catch (e) {
+        canShareJson = false;
+      }
+
+      if (!canShareJson) {
+        try {
+          const txtBlob = new Blob([jsonStr], { type: 'text/plain' });
+          jsonFallbackFile = new File([txtBlob], `${fileName}.txt`, { type: 'text/plain' });
+          canShareTxt = canShareFilesSafe([jsonFallbackFile]);
+        } catch (e) {
+          canShareTxt = false;
+        }
+      }
+
+      return {
+        payload,
+        fileName,
+        blob,
+        file,
+        jsonFallbackFile,
+        canShare: canShareJson || canShareTxt,
+        isJsonFallback: !canShareJson && canShareTxt,
+        canSavePicker: typeof window.showSaveFilePicker === 'function',
+        sizeBytes: blob.size,
+        employeesCount: appData.employees.length,
+        shiftsCount,
+        ordersCount,
+        photosCount: allPhotos.length,
+        fromMemoryFallback: photosRes.fromMemoryFallback
+      };
+    }
+
+    function updateCloudReminderHints() {
+      const rem = getCloudReminderStatus();
+      const cloudHintEl = document.getElementById('cloud-backup-last-hint');
+      if (cloudHintEl) {
+        cloudHintEl.className = rem.due ? 'text-amber' : 'text-muted';
+        cloudHintEl.textContent = rem.lastAt
+          ? `${rem.due ? '⚠ ' : ''}Последняя выгрузка: ${formatDateTimeShort(rem.lastAt)}`
+          : '⚠ Выгрузка в облако ещё не выполнялась';
+      }
+      const transferHintEl = document.getElementById('transfer-external-hint');
+      if (transferHintEl) {
+        transferHintEl.className = rem.due ? 'text-amber' : 'text-muted';
+        transferHintEl.textContent = rem.lastAt
+          ? `${rem.due ? '⚠ ' : ''}Последняя выгрузка файла: ${formatDateTimeShort(rem.lastAt)}`
+          : '⚠ Файл .json на устройство ещё не выгружался';
+      }
+    }
+
+    function openCloudBackupModal() {
+      uiState.menuOpen = false;
+      if (corruptedBootInfo && corruptedBootInfo.type === 'corrupted') {
+        showToast('Сначала восстановите повреждённую базу данных');
+        openBootRecoveryModal();
+        return;
+      }
+
+      const seq = ++cloudBackupBuildSeq;
+      cloudBackupCache = null;
+      const rem = getCloudReminderStatus();
+
+      openModal(`
+        <div class="flex items-center justify-between" style="margin-bottom: 14px;">
+          <div class="flex items-center gap-2.5 min-w-0">
+            <div class="top-menu-icon" style="width: 38px; height: 38px; background: var(--amber-soft); color: var(--amber-text);">
+              <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.1" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
+              </svg>
+            </div>
+            <div class="min-w-0">
+              <h3 class="header-title truncate">Выгрузка в облако</h3>
+              <div id="cloud-backup-last-hint" class="${rem.due ? 'text-amber' : 'text-muted'}" style="font-size: 11px; font-weight: 600;">
+                ${rem.lastAt ? `${rem.due ? '⚠ ' : ''}Последняя выгрузка: ${escapeHtml(formatDateTimeShort(rem.lastAt))}` : '⚠ Выгрузка в облако ещё не выполнялась'}
+              </div>
+            </div>
+          </div>
+          <button type="button" data-action="close-modal" class="icon-btn" style="background: var(--bg-card-soft); width: 32px; height: 32px; font-weight: 700;">✕</button>
+        </div>
+
+        <div id="cloud-backup-body" class="card-soft text-center" style="padding: 26px 14px; font-size: 13.5px;">
+          <div class="text-secondary" style="font-weight: 700;">Собираем данные и фото…</div>
+          <div class="text-muted" style="font-size: 12px; margin-top: 4px;">Обычно это занимает 1–2 секунды</div>
+        </div>
+      `);
+
+      buildBackupArchive()
+        .then(archive => {
+          if (seq !== cloudBackupBuildSeq) return;
+          cloudBackupCache = archive;
+          const bodyEl = document.getElementById('cloud-backup-body');
+          if (!bodyEl) return;
+
+          const sizeLabel = formatFileSize(archive.sizeBytes);
+          const isLarge = archive.sizeBytes > 50 * 1024 * 1024;
+          const curFreq = getCloudReminderFrequency();
+
+          const buttons = [];
+
+          if (archive.canShare) {
+            buttons.push(`
+              <button type="button" data-action="cloud-backup-share" class="cloud-action-btn" style="background: var(--blue); color: #ffffff; box-shadow: 0 8px 18px -6px rgba(37, 99, 235, 0.52);">
+                <span class="cloud-action-icon" style="background: rgba(255, 255, 255, 0.18); color: #ffffff;">
+                  <svg width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.1" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M8.684 13.342C8.886 12.938 9 12.482 9 12c0-.482-.114-.938-.316-1.342m0 2.684a3 3 0 110-2.684m0 2.684l6.632 3.316m-6.632-6l6.632-3.316m0 0a3 3 0 105.367-2.684 3 3 0 00-5.367 2.684zm0 9.316a3 3 0 105.368 2.684 3 3 0 00-5.368-2.684z" />
+                  </svg>
+                </span>
+                <span class="min-w-0 flex-1">
+                  <span style="display: block; font-size: 14px; font-weight: 800; line-height: 1.2;">Отправить в облако / Поделиться</span>
+                  <span style="display: block; font-size: 11.5px; opacity: 0.88; margin-top: 2px;">Яндекс Диск, Google Диск, iCloud, Telegram</span>
+                </span>
+              </button>
+            `);
+          }
+
+          if (archive.canSavePicker) {
+            const usePrimaryStyle = !archive.canShare;
+            buttons.push(`
+              <button type="button" data-action="cloud-backup-picker" class="cloud-action-btn" style="background: ${usePrimaryStyle ? 'var(--blue)' : 'var(--emerald)'}; color: #ffffff; box-shadow: 0 8px 18px -6px rgba(5, 150, 105, 0.42);">
+                <span class="cloud-action-icon" style="background: rgba(255, 255, 255, 0.18); color: #ffffff;">
+                  <svg width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.1" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z" />
+                  </svg>
+                </span>
+                <span class="min-w-0 flex-1">
+                  <span style="display: block; font-size: 14px; font-weight: 800; line-height: 1.2;">Выбрать папку / флешку / телефон</span>
+                  <span style="display: block; font-size: 11.5px; opacity: 0.88; margin-top: 2px;">Сохранит чистый .json туда, куда укажете</span>
+                </span>
+              </button>
+            `);
+          }
+
+          const downloadIsPrimary = !archive.canShare && !archive.canSavePicker;
+          buttons.push(`
+            <button type="button" data-action="cloud-backup-download" class="cloud-action-btn" style="background: ${downloadIsPrimary ? 'var(--emerald)' : 'var(--bg-card)'}; color: ${downloadIsPrimary ? '#ffffff' : 'var(--text-main)'}; border: ${downloadIsPrimary ? '0' : '1px solid var(--border-main)'};">
+              <span class="cloud-action-icon" style="background: ${downloadIsPrimary ? 'rgba(255,255,255,0.18)' : 'var(--bg-card-soft)'}; color: ${downloadIsPrimary ? '#ffffff' : 'var(--text-secondary)'};">
+                <svg width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.1" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M7 10l5 5 5-5M12 15V3" />
+                </svg>
+              </span>
+              <span class="min-w-0 flex-1">
+                <span style="display: block; font-size: 14px; font-weight: 800; line-height: 1.2;">Скачать файл на устройство (.json)</span>
+                <span style="display: block; font-size: 11.5px; opacity: 0.78; margin-top: 2px;">Сохранить в «Загрузки» / «Файлы»</span>
+              </span>
+            </button>
+          `);
+
+          bodyEl.className = 'flex flex-col gap-3 text-left';
+          bodyEl.removeAttribute('style');
+          bodyEl.innerHTML = `
+            <div class="card-soft flex flex-col gap-1.5" style="font-size: 12.5px;">
+              <div class="flex items-center justify-between gap-2">
+                <span class="section-label text-emerald">Копия готова</span>
+                <span class="badge badge-blue">${escapeHtml(sizeLabel)}</span>
+              </div>
+              <div style="margin-top: 2px;">
+                Сотрудников: <b>${archive.employeesCount}</b> · Смен: <b>${archive.shiftsCount}</b> · Заявок: <b>${archive.ordersCount}</b>
+              </div>
+              <div>
+                Фотографий: <b>${archive.photosCount} шт.</b>${archive.fromMemoryFallback ? ' <span class="text-amber">(часть из памяти)</span>' : ''}
+              </div>
+            </div>
+
+            ${isLarge ? `
+              <div class="card-amber text-amber" style="font-size: 12px; font-weight: 600; line-height: 1.35;">
+                ⚠ Архив крупный (${escapeHtml(sizeLabel)}): при отправке через «Поделиться» телефон может тормозить — надёжнее выбрать папку или скачать файл.
+              </div>
+            ` : ''}
+
+            ${archive.isJsonFallback ? `
+              <div class="text-muted" style="font-size: 11.5px; line-height: 1.35; padding: 0 2px;">
+                В меню «Поделиться» файл передаётся как <b>.json.txt</b>, чтобы его принял Android — при восстановлении приложение читает такой файл без проблем.
+              </div>
+            ` : ''}
+
+            <div class="flex flex-col gap-2">
+              ${buttons.join('')}
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="flex flex-col gap-1.5">
+              <label for="cloud-reminder-frequency" class="section-label">Напоминать о выгрузке в облако</label>
+              <select id="cloud-reminder-frequency" data-change="cloud-reminder-frequency" class="input-field">
+                ${getCloudReminderOptionsHtml(curFreq)}
+              </select>
+              <div class="text-muted" style="font-size: 11px; line-height: 1.35;">
+                Если срок вышел, вверху экрана «Смены» появится плашка-напоминание с кнопкой быстрого бэкапа.
+              </div>
+            </div>
+          `;
+        })
+        .catch(err => {
+          if (seq !== cloudBackupBuildSeq) return;
+          console.warn('Ошибка сборки архива:', err);
+          const bodyEl = document.getElementById('cloud-backup-body');
+          if (bodyEl) {
+            bodyEl.innerHTML = `<div class="text-rose" style="font-weight: 700;">Не удалось собрать резервную копию</div>`;
+          }
+        });
+    }
+
+    async function shareCloudBackup() {
+      if (!cloudBackupCache || shareInFlight) return;
+      const targetFile = cloudBackupCache.isJsonFallback
+        ? cloudBackupCache.jsonFallbackFile
+        : cloudBackupCache.file;
+      if (!targetFile) return;
+
+      shareInFlight = true;
+      try {
+        await navigator.share({ files: [targetFile] });
+        markExternalBackupDone('Копия отправлена — напоминание сброшено');
+        closeModal();
+        render();
+      } catch (err) {
+        if (err && err.name === 'AbortError') {
+          showToast('Выгрузка отменена');
+        } else {
+          console.warn('Ошибка navigator.share для копии:', err);
+          showToast('Не удалось открыть меню «Поделиться» — выберите папку или скачайте файл');
+        }
+      } finally {
+        shareInFlight = false;
+      }
+    }
+
+    async function saveCloudBackupWithPicker() {
+      if (!cloudBackupCache || typeof window.showSaveFilePicker !== 'function') return;
+      const { blob, fileName, photosCount } = cloudBackupCache;
+      try {
+        const handle = await window.showSaveFilePicker({
+          suggestedName: fileName,
+          types: [{
+            description: 'Резервная копия JSON',
+            accept: { 'application/json': ['.json'] }
+          }]
+        });
+        const writable = await handle.createWritable();
+        await writable.write(blob);
+        await writable.close();
+        markExternalBackupDone(`Сохранено: ${handle.name || fileName} (фото: ${photosCount} шт.)`);
+        closeModal();
+        render();
+      } catch (err) {
+        if (err && err.name === 'AbortError') {
+          showToast('Сохранение отменено');
+        } else {
+          console.warn('Ошибка showSaveFilePicker:', err);
+          showToast('Не удалось открыть выбор папки — нажмите «Скачать файл»');
+        }
+      }
+    }
+
+    function downloadCloudBackupDirect() {
+      if (!cloudBackupCache) return;
+      const { blob, fileName, photosCount, fromMemoryFallback } = cloudBackupCache;
+      try {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = fileName;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 15000);
+        const fallbackNote = fromMemoryFallback ? ' (фото из памяти)' : '';
+        markExternalBackupDone(`Файл сохранён (фото: ${photosCount} шт.)${fallbackNote}`);
+        closeModal();
+        render();
+      } catch (err) {
+        console.warn('Ошибка скачивания копии:', err);
+        showToast('Не удалось скачать файл');
+      }
+    }
+
     function encodeTransferCode(dataObj) {
       const json = JSON.stringify(dataObj);
       const bytes = new TextEncoder().encode(json);
@@ -3395,10 +3830,9 @@
         ? `Последняя автокопия: ${formatDateTimeShort(lastBackupTs)}`
         : 'Автокопия ещё не создавалась';
 
-      const lastExternalTs = Number(safeStorageGet(LAST_EXTERNAL_BACKUP_KEY)) || 0;
-      const externalOld = !lastExternalTs || (Date.now() - lastExternalTs > 7 * 24 * 60 * 60 * 1000);
-      const lastExternalLabel = lastExternalTs
-        ? `Последняя выгрузка файла: ${formatDateTimeShort(lastExternalTs)}`
+      const rem = getCloudReminderStatus();
+      const lastExternalLabel = rem.lastAt
+        ? `Последняя выгрузка файла: ${formatDateTimeShort(rem.lastAt)}`
         : 'Файл .json на устройство ещё не выгружался';
 
       openModal(`
@@ -3421,15 +3855,19 @@
           <div class="card-soft flex flex-col gap-2">
             <div class="section-label text-blue">1. Забрать данные с этого телефона</div>
             <p class="text-secondary" style="font-size: 12px; line-height: 1.45; margin: 0;">
-              <b>Файл с фото (.json)</b> сохраняет всё вместе с фотографиями. <b>Код</b> переносит только текст и цифры.
+              <b>Выгрузка в облако</b> позволяет выбрать Яндекс Диск, папку или флешку. <b>Код</b> переносит только текст и цифры.
             </p>
-            <div class="${externalOld ? 'text-amber' : 'text-muted'}" style="font-size: 11px; font-weight: 600;">
-              ${externalOld ? '⚠ ' : ''}${escapeHtml(lastExternalLabel)}
+            <div id="transfer-external-hint" class="${rem.due ? 'text-amber' : 'text-muted'}" style="font-size: 11px; font-weight: 600;">
+              ${rem.due ? '⚠ ' : ''}${escapeHtml(lastExternalLabel)}
             </div>
             <div class="grid grid-cols-2 gap-2" style="margin-top: 2px;">
-              <button type="button" data-action="export-backup" class="btn btn-primary" style="font-size: 12.5px; padding: 10px 8px;">Файл с фото</button>
+              <button type="button" data-action="open-cloud-backup" class="btn btn-primary" style="font-size: 12.5px; padding: 10px 8px;">В облако (с фото)</button>
               <button type="button" data-action="copy-transfer-code" class="btn btn-neutral" style="font-size: 12.5px; padding: 10px 8px;">Код (без фото)</button>
             </div>
+            <label for="transfer-cloud-reminder-frequency" class="text-muted" style="font-size: 11px; font-weight: 700; margin-top: 2px;">Напоминать о выгрузке в облако:</label>
+            <select id="transfer-cloud-reminder-frequency" data-change="cloud-reminder-frequency" class="input-field" style="padding: 8px 11px; font-size: 13px;">
+              ${getCloudReminderOptionsHtml(rem.freq)}
+            </select>
           </div>
 
           <div class="card-soft flex flex-col gap-2">
@@ -3444,7 +3882,7 @@
           </div>
 
           <div class="card-indigo flex flex-col gap-2">
-            <div class="section-label text-indigo">Автоматическая копия</div>
+            <div class="section-label text-indigo">Локальная автокопия (внутри браузера)</div>
             <div class="text-muted" style="font-size: 11.5px;">${escapeHtml(lastBackupLabel)}</div>
             <select id="auto-backup-frequency" data-change="auto-backup-frequency" class="input-field">
               <option value="off" ${getAutoBackupFrequency() === 'off' ? 'selected' : ''}>Выключено</option>
@@ -3453,7 +3891,7 @@
               <option value="30" ${getAutoBackupFrequency() === '30' ? 'selected' : ''}>Раз в месяц</option>
             </select>
             <div class="text-muted" style="font-size: 11px; line-height: 1.35;">
-              Создаётся во время работы приложения (при закрытом браузере фон не запускается).
+              Страхует от случайного удаления внутри приложения, но не заменяет выгрузку в облако.
             </div>
             <div id="auto-backup-list" class="flex flex-col gap-1.5">
               <div class="text-muted" style="font-size: 11.5px;">Загрузка списка копий...</div>
@@ -3888,7 +4326,6 @@
       showToast('Нет сети — скачана таблица CSV');
     }
 
-    // Выгрузка чистого HTML без технических вставок среды редактирования и временного состояния DOM
     function downloadStandaloneHtml() {
       uiState.menuOpen = false;
       render();
@@ -3933,26 +4370,18 @@
       render();
       showToast('Сборка архива с фото...');
       try {
-        const photosRes = await getAllPhotosFromDBWithStatus();
-        const allPhotos = collectAllPhotosIncludingMemory(photosRes.photos);
-        const payload = {
-          ...appData,
-          _backupVersion: 2,
-          _exportedAt: new Date().toISOString(),
-          photos: allPhotos
-        };
-        const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
-        const url = URL.createObjectURL(blob);
+        const archive = await buildBackupArchive();
+        const url = URL.createObjectURL(archive.blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `backup_smeny_${getTodayISO()}.json`;
+        a.download = archive.fileName;
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
         URL.revokeObjectURL(url);
-        safeStorageSetStatus(LAST_EXTERNAL_BACKUP_KEY, String(Date.now()));
-        const fallbackNote = photosRes.fromMemoryFallback ? ' (фото из памяти)' : '';
-        showToast(`Файл сохранён (фото: ${allPhotos.length} шт.)${fallbackNote}`);
+        const fallbackNote = archive.fromMemoryFallback ? ' (фото из памяти)' : '';
+        markExternalBackupDone(`Файл сохранён (фото: ${archive.photosCount} шт.)${fallbackNote}`);
+        render();
       } catch (err) {
         console.warn('Ошибка экспорта резервной копии:', err);
         showToast('Не удалось создать резервную копию');
@@ -3966,6 +4395,7 @@
       const emp = getCurrentEmployee();
       const store = getEmployeeStore();
       const allMonths = getAllAvailableMonthKeys().reverse();
+      const cloudRem = getCloudReminderStatus();
 
       let shifts = getSortedShifts(store);
       if (uiState.selectedMonthFilter !== 'all') {
@@ -4037,12 +4467,13 @@
                   ${uiState.isEditingShifts ? 'Готово' : 'Редактировать'}
                 </button>
 
-                <button type="button" data-action="toggle-top-menu" class="icon-btn" aria-label="Меню">
+                <button type="button" data-action="toggle-top-menu" class="icon-btn relative" aria-label="Меню">
                   <svg width="20" height="20" fill="currentColor" viewBox="0 0 24 24">
                     <circle cx="12" cy="5" r="1.9"></circle>
                     <circle cx="12" cy="12" r="1.9"></circle>
                     <circle cx="12" cy="19" r="1.9"></circle>
                   </svg>
+                  ${cloudRem.due ? `<span class="cloud-reminder-dot"></span>` : ''}
                 </button>
 
                 ${uiState.menuOpen ? `
@@ -4072,6 +4503,16 @@
                         </svg>
                       </span>
                       <span>Вывод в Excel (цветной .xlsx)</span>
+                    </button>
+
+                    <button type="button" data-action="open-cloud-backup" class="top-menu-item">
+                      <span class="top-menu-icon" style="background: var(--amber-soft); color: var(--amber-text);">
+                        <svg width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.1" viewBox="0 0 24 24">
+                          <path stroke-linecap="round" stroke-linejoin="round" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
+                        </svg>
+                      </span>
+                      <span class="flex-1 min-w-0 truncate">Выгрузка в облако</span>
+                      ${cloudRem.due ? `<span style="width: 8px; height: 8px; border-radius: 9999px; background: #d97706; flex-shrink: 0;"></span>` : ''}
                     </button>
 
                     <button type="button" data-action="open-transfer-modal" class="top-menu-item">
@@ -4116,6 +4557,19 @@
             <div class="flex items-center gap-2 overflow-x-auto no-scrollbar" style="padding-top: 14px;">
               ${monthChipsHtml}
             </div>
+
+            ${cloudRem.visible ? `
+              <div class="cloud-reminder-banner animate-screen">
+                <div class="min-w-0 flex-1">
+                  <div class="text-amber" style="font-size: 12.5px; font-weight: 800; line-height: 1.2;">Пора сделать бэкап в облако</div>
+                  <div class="text-secondary truncate" style="font-size: 11px; margin-top: 2px;">${escapeHtml(cloudRem.subtitle)}</div>
+                </div>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <button type="button" data-action="open-cloud-backup" class="btn" style="padding: 7px 11px; border-radius: 11px; font-size: 12px; background: #d97706; color: #ffffff;">Бэкап</button>
+                  <button type="button" data-action="snooze-cloud-reminder" class="btn btn-neutral" style="padding: 7px 9px; border-radius: 11px; font-size: 11.5px; color: var(--text-secondary);">Позже</button>
+                </div>
+              </div>
+            ` : ''}
           </header>
 
           <div class="screen-body screen-body-bottom">
@@ -5175,6 +5629,31 @@
           exportToExcel();
           break;
 
+        case 'open-cloud-backup':
+          openCloudBackupModal();
+          break;
+
+        case 'snooze-cloud-reminder': {
+          const freqDays = Number(getCloudReminderFrequency()) || 7;
+          const snoozeHours = freqDays <= 1 ? 6 : 24;
+          safeStorageSetStatus(CLOUD_REMINDER_SNOOZE_KEY, String(Date.now() + snoozeHours * 3600000));
+          render();
+          showToast(snoozeHours === 6 ? 'Напомним через 6 часов' : 'Напомним завтра');
+          break;
+        }
+
+        case 'cloud-backup-share':
+          shareCloudBackup();
+          break;
+
+        case 'cloud-backup-picker':
+          saveCloudBackupWithPicker();
+          break;
+
+        case 'cloud-backup-download':
+          downloadCloudBackupDirect();
+          break;
+
         case 'open-transfer-modal':
           openTransferModal();
           break;
@@ -5506,7 +5985,7 @@
           if (!saved.ok) {
             showToast(
               saved.isQuota
-                ? '⚠ Память заполнена — заявка не сохранена! Скачайте копию .json'
+                ? '⚠ Память заполнена — заявка не сохранена! Выгрузите копию в облако'
                 : '⚠ Не удалось сохранить заявку в память браузера'
             );
             break;
@@ -5818,6 +6297,15 @@
           render();
           if (saved.ok) showToast(`Дата смены: ${formatDateHuman(el.value)}`);
         }
+        return;
+      }
+
+      if (changeType === 'cloud-reminder-frequency') {
+        safeStorageSetStatus(CLOUD_REMINDER_PREF_KEY, el.value);
+        try { localStorage.removeItem(CLOUD_REMINDER_SNOOZE_KEY); } catch (err) {}
+        updateCloudReminderHints();
+        render();
+        showToast(el.value === 'off' ? 'Напоминания отключены' : 'Период напоминаний сохранён');
         return;
       }
 
