@@ -1380,8 +1380,8 @@
       </div>
     </nav>
 
-    <!-- Скрытые поля выбора файлов (.txt добавлен для копий, отправленных через меню «Поделиться» на Android) -->
-    <input id="backup-file-input" type="file" accept=".json,.txt,application/json,text/plain" data-change="backup-file" class="hidden">
+    <!-- Скрытые поля выбора файлов (.txt для копий через «Поделиться», .zip для архивов фото) -->
+    <input id="backup-file-input" type="file" accept=".json,.txt,.zip,application/json,application/zip,text/plain" data-change="backup-file" class="hidden">
     <input id="order-photo-camera-input" type="file" accept="image/*" capture="environment" data-change="order-photo-file" class="hidden">
     <input id="order-photo-gallery-input" type="file" accept="image/*" multiple data-change="order-photo-file" class="hidden">
 
@@ -1394,6 +1394,10 @@
     // 1. ХРАНИЛИЩЕ ДАННЫХ, ФОТО (IndexedDB) И АВТОКОПИИ
     // =========================================================================
     const STORAGE_KEY = 'work_shift_tracker_v2';
+    const STORAGE_SAVED_AT_KEY = 'work_shift_tracker_saved_at_v2';
+    const APP_STATE_DB_NAME = 'work_shift_state_db_v1';
+    const APP_STATE_STORE_NAME = 'kv';
+    const APP_STATE_RECORD_KEY = 'app_data_v2';
     const CORRUPTED_BACKUP_PREFIX = 'work_shift_tracker_corrupted_';
     const PHOTO_DB_NAME = 'work_shift_photos_db_v1';
     const PHOTO_STORE_NAME = 'order_photos';
@@ -1402,19 +1406,34 @@
     const AUTO_BACKUP_PREF_KEY = 'work_shift_auto_backup_frequency_v1';
     const AUTO_BACKUP_LAST_KEY = 'work_shift_auto_backup_last_v1';
     const LAST_EXTERNAL_BACKUP_KEY = 'work_shift_last_external_backup_v1';
+    const LAST_PHOTO_ZIP_BACKUP_KEY = 'work_shift_last_photo_zip_backup_v1';
     const CLOUD_REMINDER_PREF_KEY = 'work_shift_cloud_reminder_frequency_v1';
     const CLOUD_REMINDER_SNOOZE_KEY = 'work_shift_cloud_reminder_snooze_v1';
     const XLSX_CDN_URL = 'https://cdn.jsdelivr.net/npm/xlsx-js-style@1.2.0/dist/xlsx.bundle.js';
+    const PHOTO_MAX_SIDE = 1280;
+    const PHOTO_JPEG_QUALITY = 0.65;
+    const MAX_FULL_JSON_PHOTO_BYTES = 180 * 1024 * 1024;
 
     const orderPhotosCache = {};
     const orderFilesCache = {};
+    const orderPhotoCounts = {};
+    const photoObjectUrls = new Map();
     const unpersistedPhotoIds = new Set();
+    let currentLoadedShiftOrderIds = new Set();
     let photoDbPromise = null;
+    let stateDbPromise = null;
     let autoBackupDbPromise = null;
     let autoBackupInProgress = false;
     let autoBackupListCache = [];
     let cloudBackupCache = null;
     let cloudBackupBuildSeq = 0;
+    let cloudBackupMode = 'light';
+    let cloudZipMonthKey = 'all';
+    let storageStatsCache = null;
+    let saveDebounceTimer = null;
+    let saveDirty = false;
+    let idbOverflowNoticeShown = false;
+    let userEditedSinceBoot = false;
     let shareInFlight = false;
     let pendingConfirmAction = null;
     let toastTimer = null;
@@ -1461,6 +1480,70 @@
 
     function isValidImageDataUrl(str) {
       return typeof str === 'string' && /^data:image\/[a-zA-Z0-9.+-]+;base64,/.test(str);
+    }
+
+    // Расширенное IndexedDB-хранилище для текстовой базы (обход лимита 5 МБ localStorage)
+    function openAppStateDB() {
+      if (stateDbPromise) return stateDbPromise;
+      stateDbPromise = new Promise((resolve, reject) => {
+        try {
+          if (!window.indexedDB) {
+            stateDbPromise = null;
+            reject(new Error('IndexedDB не поддерживается'));
+            return;
+          }
+          const req = indexedDB.open(APP_STATE_DB_NAME, 1);
+          req.onupgradeneeded = (e) => {
+            const db = e.target.result;
+            if (!db.objectStoreNames.contains(APP_STATE_STORE_NAME)) {
+              db.createObjectStore(APP_STATE_STORE_NAME, { keyPath: 'key' });
+            }
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => {
+            stateDbPromise = null;
+            reject(req.error || new Error('Ошибка открытия базы состояния'));
+          };
+        } catch (err) {
+          stateDbPromise = null;
+          reject(err);
+        }
+      });
+      return stateDbPromise;
+    }
+
+    async function writeAppStateToIDB(serialized, savedAt) {
+      try {
+        const db = await openAppStateDB();
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(APP_STATE_STORE_NAME, 'readwrite');
+          tx.objectStore(APP_STATE_STORE_NAME).put({
+            key: APP_STATE_RECORD_KEY,
+            json: serialized,
+            savedAt: savedAt || Date.now()
+          });
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error || new Error('Ошибка записи базы в IndexedDB'));
+          tx.onabort = () => reject(tx.error || new Error('Запись базы в IndexedDB отменена'));
+        });
+        return { ok: true, error: null };
+      } catch (err) {
+        return { ok: false, error: err };
+      }
+    }
+
+    async function readAppStateFromIDB() {
+      try {
+        const db = await openAppStateDB();
+        return await new Promise((resolve) => {
+          const tx = db.transaction(APP_STATE_STORE_NAME, 'readonly');
+          const req = tx.objectStore(APP_STATE_STORE_NAME).get(APP_STATE_RECORD_KEY);
+          req.onsuccess = () => resolve(req.result || null);
+          req.onerror = () => resolve(null);
+        });
+      } catch (err) {
+        return null;
+      }
     }
 
     // Строгая проверка структуры резервной копии / кода переноса / сохранённой базы
@@ -1635,81 +1718,268 @@
       return new File([u8arr], fileName, { type: mime });
     }
 
-    function rebuildOrderFilesCache(orderId) {
-      const photos = orderPhotosCache[orderId];
-      if (!Array.isArray(photos) || photos.length === 0) {
-        orderFilesCache[orderId] = [];
-        return [];
+    function dataUrlToBlob(dataUrl) {
+      const parts = String(dataUrl).split(',');
+      const mimeMatch = (parts[0] || '').match(/:(.*?);/);
+      const mime = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+      const bstr = atob(parts[1] || '');
+      let n = bstr.length;
+      const u8arr = new Uint8Array(n);
+      while (n--) {
+        u8arr[n] = bstr.charCodeAt(n);
       }
-      const files = [];
-      photos.forEach((p, idx) => {
-        try {
-          if (p && p.dataUrl) {
-            files.push(dataUrlToFile(p.dataUrl, p.fileName || `zayavka_photo_${idx + 1}.jpg`));
+      return new Blob([u8arr], { type: mime });
+    }
+
+    function blobToDataUrl(blob) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(reader.error || new Error('Ошибка чтения изображения'));
+        reader.readAsDataURL(blob);
+      });
+    }
+
+    function ensureJpgExtension(fileName) {
+      const clean = String(fileName || 'photo.jpg').trim() || 'photo.jpg';
+      const dotIdx = clean.lastIndexOf('.');
+      const base = dotIdx > 0 ? clean.slice(0, dotIdx) : clean;
+      return `${base}.jpg`;
+    }
+
+    function estimatePhotoRecordBytes(p) {
+      if (!p) return 0;
+      if (p.blob instanceof Blob) return p.blob.size;
+      if (typeof p.size === 'number' && p.size > 0) return p.size;
+      if (typeof p.dataUrl === 'string') {
+        const comma = p.dataUrl.indexOf(',');
+        const b64Len = comma >= 0 ? p.dataUrl.length - comma - 1 : p.dataUrl.length;
+        return Math.round(b64Len * 0.75);
+      }
+      return 0;
+    }
+
+    function photoRecordToFile(p, fallbackName) {
+      const name = p && p.fileName ? p.fileName : (fallbackName || 'photo.jpg');
+      try {
+        if (p && p.blob instanceof Blob) {
+          return new File([p.blob], name, { type: p.blob.type || p.mime || 'image/jpeg' });
+        }
+        if (p && p.dataUrl) {
+          return dataUrlToFile(p.dataUrl, name);
+        }
+      } catch (err) {
+        console.warn('Не удалось подготовить файл фото:', err);
+      }
+      return null;
+    }
+
+    // Возвращает blob:-ссылку для бинарного фото или dataUrl для старых снимков
+    function getPhotoDisplayUrl(photo) {
+      if (!photo) return '';
+      if (photo.blob instanceof Blob) {
+        if (photoObjectUrls.has(photo.id)) {
+          return photoObjectUrls.get(photo.id);
+        }
+        const url = URL.createObjectURL(photo.blob);
+        photoObjectUrls.set(photo.id, url);
+        return url;
+      }
+      return photo.dataUrl || '';
+    }
+
+    function revokePhotoObjectUrl(photoId) {
+      const url = photoObjectUrls.get(photoId);
+      if (url) {
+        try { URL.revokeObjectURL(url); } catch (e) {}
+        photoObjectUrls.delete(photoId);
+      }
+    }
+
+    // Выгружает кэш фото и освобождает ObjectURL для всех заявок вне текущей смены
+    function releasePhotoCacheExcept(keepOrderIds = new Set()) {
+      Object.keys(orderPhotosCache).forEach(orderId => {
+        if (keepOrderIds.has(orderId)) return;
+        const list = orderPhotosCache[orderId] || [];
+        const unsaved = list.filter(p => p && unpersistedPhotoIds.has(p.id));
+        list.forEach(p => {
+          if (p && !unpersistedPhotoIds.has(p.id)) {
+            revokePhotoObjectUrl(p.id);
           }
-        } catch (err) {
-          console.warn('Не удалось подготовить файл фото:', err);
+        });
+        if (unsaved.length > 0) {
+          orderPhotosCache[orderId] = unsaved;
+          loadedOrderPhotos.delete(orderId);
+          rebuildOrderFilesCache(orderId);
+        } else {
+          delete orderPhotosCache[orderId];
+          delete orderFilesCache[orderId];
+          loadedOrderPhotos.delete(orderId);
         }
       });
-      orderFilesCache[orderId] = files;
+      currentLoadedShiftOrderIds = new Set(keepOrderIds);
+    }
+
+    function clearAllLoadedPhotoCaches() {
+      photoObjectUrls.forEach(url => {
+        try { URL.revokeObjectURL(url); } catch (e) {}
+      });
+      photoObjectUrls.clear();
+      Object.keys(orderPhotosCache).forEach(k => delete orderPhotosCache[k]);
+      loadedOrderPhotos.clear();
+      photoLoadPromises.clear();
+      photoCountPromises.clear();
+      Object.keys(orderFilesCache).forEach(k => delete orderFilesCache[k]);
+      Object.keys(orderPhotoCounts).forEach(k => delete orderPhotoCounts[k]);
+      currentLoadedShiftOrderIds.clear();
+    }
+
+    function rebuildOrderFilesCache(orderId) {
+      // File-объекты создаются только в момент отправки/экспорта и не удерживаются в ОЗУ.
+      const photos = orderPhotosCache[orderId];
+      if (!Array.isArray(photos) || photos.length === 0) return [];
+      const files = [];
+      photos.forEach((p, idx) => {
+        const f = photoRecordToFile(p, `zayavka_photo_${idx + 1}.jpg`);
+        if (f) files.push(f);
+      });
       return files;
     }
 
-    async function preloadAllOrderPhotos() {
-      try {
-        const res = await getAllPhotosFromDBWithStatus();
-        if (!res.ok) return;
-        const grouped = {};
-        res.photos.forEach(p => {
-          if (!p || !p.orderId) return;
-          if (!grouped[p.orderId]) grouped[p.orderId] = [];
-          grouped[p.orderId].push(p);
-        });
-        Object.keys(grouped).forEach(orderId => {
-          const dbList = grouped[orderId];
-          const dbIds = new Set(dbList.map(p => p.id));
-          const memOnly = (orderPhotosCache[orderId] || []).filter(p => unpersistedPhotoIds.has(p.id) && !dbIds.has(p.id));
-          orderPhotosCache[orderId] = [...dbList, ...memOnly].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-          rebuildOrderFilesCache(orderId);
-        });
-      } catch (e) {
-        console.warn('Предзагрузка фото пропущена:', e);
-      }
+    const photoLoadPromises = new Map();
+    const photoCountPromises = new Map();
+    const loadedOrderPhotos = new Set();
+
+    // Считает фото курсором IndexedDB, не извлекая Blob-файлы в оперативную память.
+    async function getOrderPhotoCount(orderId) {
+      if (!orderId) return 0;
+      if (typeof orderPhotoCounts[orderId] === 'number') return orderPhotoCounts[orderId];
+      if (photoCountPromises.has(orderId)) return photoCountPromises.get(orderId);
+      const promise = (async () => {
+        let persistedCount = 0;
+        try {
+          const db = await openPhotoDB();
+          persistedCount = await new Promise((resolve) => {
+            const tx = db.transaction(PHOTO_STORE_NAME, 'readonly');
+            const idx = tx.objectStore(PHOTO_STORE_NAME).index('orderId');
+            const req = idx.openCursor(IDBKeyRange.only(orderId));
+            let count = 0;
+            req.onsuccess = () => {
+              const cursor = req.result;
+              if (!cursor) return resolve(count);
+              if (cursor.value && !cursor.value.trashed) count++;
+              cursor.continue();
+            };
+            req.onerror = () => resolve(0);
+          });
+        } catch (e) {}
+        const cached = orderPhotosCache[orderId] || [];
+        // В кэше могут быть несохранённые снимки; добавляем их к количеству из БД.
+        const unsavedCount = cached.filter(p => p && unpersistedPhotoIds.has(p.id)).length;
+        const total = persistedCount + unsavedCount;
+        orderPhotoCounts[orderId] = total;
+        return total;
+      })().finally(() => photoCountPromises.delete(orderId));
+      photoCountPromises.set(orderId, promise);
+      return promise;
     }
 
-    async function loadOrderPhotos(orderId) {
-      if (!orderId) return [];
-      try {
-        const db = await openPhotoDB();
-        return await new Promise((resolve) => {
-          const tx = db.transaction(PHOTO_STORE_NAME, 'readonly');
-          const store = tx.objectStore(PHOTO_STORE_NAME);
-          const idx = store.index('orderId');
-          const req = idx.getAll(orderId);
-          req.onsuccess = () => {
-            const dbList = (req.result || []).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-            const dbIds = new Set(dbList.map(p => p.id));
-            const memOnly = (orderPhotosCache[orderId] || []).filter(p => unpersistedPhotoIds.has(p.id) && !dbIds.has(p.id));
-            const merged = [...dbList, ...memOnly].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-            orderPhotosCache[orderId] = merged;
-            rebuildOrderFilesCache(orderId);
-            resolve(merged);
+    // На экране смены загружаются только количества фото; сами Blob читаются при открытии заявки.
+    function updateShiftOrderPhotoBadges(orderId, count) {
+      const badges = Array.from(document.querySelectorAll('[data-photo-badge]'))
+        .filter(el => el.getAttribute('data-photo-badge') === orderId);
+      badges.forEach(badge => {
+        if (count > 0) {
+          badge.textContent = `📷 ${count}`;
+          badge.classList.remove('hidden');
+        } else {
+          badge.classList.add('hidden');
+        }
+      });
+      const shareLabels = Array.from(document.querySelectorAll('[data-share-count-label]'))
+        .filter(el => el.getAttribute('data-share-count-label') === orderId);
+      shareLabels.forEach(label => {
+        label.textContent = count > 0 ? `Отправить (${count})` : 'Отправить';
+      });
+    }
+
+    async function preloadShiftPhotos(shift) {
+      if (!shift || !Array.isArray(shift.orders)) return;
+      const orderIds = shift.orders.map(o => o.id).filter(Boolean);
+      // На экране смены Blob-фото не нужны: освобождаем их, оставляя несохранённые снимки.
+      releasePhotoCacheExcept(new Set());
+      await Promise.all(orderIds.map(async (ordId) => {
+        const count = await getOrderPhotoCount(ordId);
+        if (uiState.screen === 'shift-detail' && uiState.activeShiftId === shift.id) {
+          updateShiftOrderPhotoBadges(ordId, count);
+        }
+      }));
+    }
+
+    function loadOrderPhotos(orderId) {
+      if (!orderId) return Promise.resolve([]);
+      if (loadedOrderPhotos.has(orderId)) {
+        return Promise.resolve(orderPhotosCache[orderId] || []);
+      }
+      if (photoLoadPromises.has(orderId)) return photoLoadPromises.get(orderId);
+      const promise = (async () => {
+        try {
+          const db = await openPhotoDB();
+          return await new Promise((resolve) => {
+            const tx = db.transaction(PHOTO_STORE_NAME, 'readonly');
+            const store = tx.objectStore(PHOTO_STORE_NAME);
+            const idx = store.index('orderId');
+            const req = idx.getAll(orderId);
+            req.onsuccess = () => {
+              const dbList = (req.result || [])
+                .filter(p => p && !p.trashed)
+                .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+              const dbIds = new Set(dbList.map(p => p.id));
+              const memOnly = (orderPhotosCache[orderId] || []).filter(p => unpersistedPhotoIds.has(p.id) && !dbIds.has(p.id));
+              const merged = [...dbList, ...memOnly].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+              orderPhotosCache[orderId] = merged;
+              orderPhotoCounts[orderId] = merged.length;
+              loadedOrderPhotos.add(orderId);
+              resolve(merged);
+            };
+            req.onerror = () => resolve(orderPhotosCache[orderId] || []);
+          });
+        } catch (e) {
+          return orderPhotosCache[orderId] || [];
+        }
+      })().finally(() => photoLoadPromises.delete(orderId));
+      photoLoadPromises.set(orderId, promise);
+      return promise;
+    }
+
+    async function savePhotoRecord(orderId, compressedImage, fileName) {
+      const isBlobObj = compressedImage && compressedImage.blob instanceof Blob;
+      const isRawBlob = compressedImage instanceof Blob;
+      const blob = isBlobObj ? compressedImage.blob : (isRawBlob ? compressedImage : null);
+      const finalName = ensureJpgExtension(fileName || 'photo.jpg');
+
+      const record = blob
+        ? {
+            id: generateId('photo'),
+            orderId,
+            blob,
+            mime: blob.type || 'image/jpeg',
+            size: blob.size,
+            fileName: finalName,
+            trashed: false,
+            createdAt: Date.now()
+          }
+        : {
+            id: generateId('photo'),
+            orderId,
+            dataUrl: String(compressedImage || ''),
+            mime: 'image/jpeg',
+            size: estimatePhotoRecordBytes({ dataUrl: String(compressedImage || '') }),
+            fileName: finalName,
+            trashed: false,
+            createdAt: Date.now()
           };
-          req.onerror = () => resolve(orderPhotosCache[orderId] || []);
-        });
-      } catch (e) {
-        return orderPhotosCache[orderId] || [];
-      }
-    }
 
-    async function savePhotoRecord(orderId, dataUrl, fileName) {
-      const record = {
-        id: generateId('photo'),
-        orderId,
-        dataUrl,
-        fileName: fileName || 'photo.jpg',
-        createdAt: Date.now()
-      };
       let persisted = false;
       let error = null;
       try {
@@ -1728,23 +1998,113 @@
         error = err;
         unpersistedPhotoIds.add(record.id);
       }
+      const wasFullyLoaded = loadedOrderPhotos.has(orderId);
       if (!orderPhotosCache[orderId]) orderPhotosCache[orderId] = [];
       orderPhotosCache[orderId].push(record);
+      if (!wasFullyLoaded) loadedOrderPhotos.delete(orderId);
+      orderPhotoCounts[orderId] = (Number(orderPhotoCounts[orderId]) || 0) + 1;
+      photoCountPromises.delete(orderId);
       rebuildOrderFilesCache(orderId);
       return { record, persisted, error };
     }
 
-    async function deletePhotoRecord(orderId, photoId) {
+    // Собирает ID фото, на которые ещё ссылается хотя бы одна из 3 локальных автокопий
+    async function getSnapshotReferencedPhotoIds() {
+      const refIds = new Set();
+      try {
+        const snaps = await listAutoBackups();
+        snaps.forEach(snap => {
+          if (Array.isArray(snap.photoIds)) {
+            snap.photoIds.forEach(id => { if (typeof id === 'string') refIds.add(id); });
+          } else if (snap.payload && Array.isArray(snap.payload.photos)) {
+            snap.payload.photos.forEach(p => { if (p && typeof p.id === 'string') refIds.add(p.id); });
+          }
+        });
+      } catch (e) {}
+      return refIds;
+    }
+
+    // Физически удаляет из IndexedDB фото, скрытые после удаления, если они больше не нужны ни одной автокопии
+    async function cleanupOrphanedTrashedPhotos() {
+      if (!window.indexedDB) return 0;
+      try {
+        const refIds = await getSnapshotReferencedPhotoIds();
+        const db = await openPhotoDB();
+        return await new Promise((resolve) => {
+          let removed = 0;
+          const tx = db.transaction(PHOTO_STORE_NAME, 'readwrite');
+          const store = tx.objectStore(PHOTO_STORE_NAME);
+          const req = store.openCursor();
+          req.onsuccess = (e) => {
+            const cursor = e.target.result;
+            if (!cursor) return;
+            const rec = cursor.value;
+            if (rec && rec.trashed && !refIds.has(rec.id)) {
+              cursor.delete();
+              removed++;
+            }
+            cursor.continue();
+          };
+          tx.oncomplete = () => resolve(removed);
+          tx.onerror = () => resolve(0);
+        });
+      } catch (err) {
+        return 0;
+      }
+    }
+
+    async function getAllLivePhotoIds() {
+      const ids = new Set();
+      try {
+        const db = await openPhotoDB();
+        await new Promise((resolve) => {
+          const tx = db.transaction(PHOTO_STORE_NAME, 'readonly');
+          const req = tx.objectStore(PHOTO_STORE_NAME).openCursor();
+          req.onsuccess = (e) => {
+            const cursor = e.target.result;
+            if (!cursor) return;
+            const rec = cursor.value;
+            if (rec && !rec.trashed && typeof rec.id === 'string') {
+              ids.add(rec.id);
+            }
+            cursor.continue();
+          };
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        });
+      } catch (e) {
+        Object.values(orderPhotosCache).forEach(arr => {
+          if (Array.isArray(arr)) arr.forEach(p => { if (p && !p.trashed) ids.add(p.id); });
+        });
+      }
+      return Array.from(ids);
+    }
+
+    async function deletePhotoRecord(orderId, photoId, preloadedRefIds = null) {
       let ok = true;
       let error = null;
       const wasUnpersisted = unpersistedPhotoIds.has(photoId);
 
       if (!wasUnpersisted) {
         try {
+          const refIds = preloadedRefIds || await getSnapshotReferencedPhotoIds();
+          const keepForSnapshot = refIds.has(photoId);
           const db = await openPhotoDB();
           await new Promise((resolve, reject) => {
             const tx = db.transaction(PHOTO_STORE_NAME, 'readwrite');
-            tx.objectStore(PHOTO_STORE_NAME).delete(photoId);
+            const store = tx.objectStore(PHOTO_STORE_NAME);
+            if (keepForSnapshot) {
+              const getReq = store.get(photoId);
+              getReq.onsuccess = () => {
+                const rec = getReq.result;
+                if (rec) {
+                  rec.trashed = true;
+                  store.put(rec);
+                }
+              };
+            } else {
+              store.delete(photoId);
+            }
             tx.oncomplete = () => resolve();
             tx.onerror = () => reject(tx.error || new Error('Ошибка удаления фото'));
             tx.onabort = () => reject(tx.error || new Error('Удаление фото отменено'));
@@ -1758,45 +2118,66 @@
 
       if (ok) {
         unpersistedPhotoIds.delete(photoId);
+        revokePhotoObjectUrl(photoId);
         if (orderPhotosCache[orderId]) {
           orderPhotosCache[orderId] = orderPhotosCache[orderId].filter(p => p.id !== photoId);
+          if (loadedOrderPhotos.has(orderId)) {
+            orderPhotoCounts[orderId] = orderPhotosCache[orderId].length;
+          } else if (typeof orderPhotoCounts[orderId] === 'number' && orderPhotoCounts[orderId] > 0) {
+            orderPhotoCounts[orderId]--;
+          }
           rebuildOrderFilesCache(orderId);
+        } else if (typeof orderPhotoCounts[orderId] === 'number' && orderPhotoCounts[orderId] > 0) {
+          orderPhotoCounts[orderId]--;
         }
       }
       return { ok, error };
     }
 
-    async function deleteAllPhotosForOrder(orderId) {
-      const existing = Object.prototype.hasOwnProperty.call(orderPhotosCache, orderId)
-        ? orderPhotosCache[orderId]
+    async function deleteAllPhotosForOrder(orderId, preloadedRefIds = null) {
+      const existing = loadedOrderPhotos.has(orderId)
+        ? (orderPhotosCache[orderId] || [])
         : await loadOrderPhotos(orderId);
+      if (!existing.length) {
+        delete orderPhotosCache[orderId];
+        delete orderFilesCache[orderId];
+        loadedOrderPhotos.delete(orderId);
+        orderPhotoCounts[orderId] = 0;
+        return { ok: true, failed: 0 };
+      }
+      const refIds = preloadedRefIds || await getSnapshotReferencedPhotoIds();
       let failed = 0;
       for (const p of [...existing]) {
-        const res = await deletePhotoRecord(orderId, p.id);
+        const res = await deletePhotoRecord(orderId, p.id, refIds);
         if (!res.ok) failed++;
       }
       if (failed === 0) {
         delete orderPhotosCache[orderId];
         delete orderFilesCache[orderId];
+        loadedOrderPhotos.delete(orderId);
+        orderPhotoCounts[orderId] = 0;
       }
       return { ok: failed === 0, failed };
     }
 
-    async function getAllPhotosFromDBWithStatus() {
+    async function getAllPhotosFromDBWithStatus(includeTrashed = false) {
       try {
         const db = await openPhotoDB();
         const list = await new Promise((resolve, reject) => {
           const tx = db.transaction(PHOTO_STORE_NAME, 'readonly');
           const store = tx.objectStore(PHOTO_STORE_NAME);
           const req = store.getAll();
-          req.onsuccess = () => resolve(req.result || []);
+          req.onsuccess = () => {
+            const raw = req.result || [];
+            resolve(includeTrashed ? raw : raw.filter(p => p && !p.trashed));
+          };
           req.onerror = () => reject(req.error || new Error('Ошибка чтения фото'));
         });
         return { ok: true, photos: list, fromMemoryFallback: false, error: null };
       } catch (e) {
         const fallback = [];
         Object.values(orderPhotosCache).forEach(arr => {
-          if (Array.isArray(arr)) fallback.push(...arr);
+          if (Array.isArray(arr)) fallback.push(...arr.filter(p => p && (includeTrashed || !p.trashed)));
         });
         return { ok: false, photos: fallback, fromMemoryFallback: true, error: e };
       }
@@ -1819,51 +2200,213 @@
       return photos;
     }
 
-    // Атомарная замена всех фотографий в одной транзакции IndexedDB (очистка старых + запись новых)
-    async function replaceAllPhotosInDB(photosList) {
+    function getOrderIdToMonthMap() {
+      const map = {};
+      appData.employees.forEach(emp => {
+        const st = appData.dataByEmployee[emp.id];
+        if (st && Array.isArray(st.shifts)) {
+          st.shifts.forEach(s => {
+            const mk = (s && s.date && s.date.length >= 7) ? s.date.slice(0, 7) : '';
+            if (mk && Array.isArray(s.orders)) {
+              s.orders.forEach(o => {
+                if (o && o.id) map[o.id] = mk;
+              });
+            }
+          });
+        }
+      });
+      return map;
+    }
+
+    function getPhotoMonthKey(photo, orderMonthMap) {
+      if (photo && photo.orderId && orderMonthMap[photo.orderId]) {
+        return orderMonthMap[photo.orderId];
+      }
+      const d = new Date((photo && photo.createdAt) || Date.now());
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    }
+
+    // Подсчёт статистики памяти через курсор (без удержания всех изображений в ОЗУ)
+    async function getStorageStats() {
+      const orderMonthMap = getOrderIdToMonthMap();
+      const monthBuckets = {};
+      const countedIds = new Set();
+      let livePhotosCount = 0;
+      let livePhotosBytes = 0;
+      let trashedPhotosCount = 0;
+      let trashedPhotosBytes = 0;
+      let legacyBase64Count = 0;
+
+      const addLiveRecord = (rec) => {
+        if (!rec || countedIds.has(rec.id)) return;
+        countedIds.add(rec.id);
+        const bytes = estimatePhotoRecordBytes(rec);
+        const mk = getPhotoMonthKey(rec, orderMonthMap);
+        livePhotosCount++;
+        livePhotosBytes += bytes;
+        if (!(rec.blob instanceof Blob) && rec.dataUrl) legacyBase64Count++;
+        if (!monthBuckets[mk]) monthBuckets[mk] = { count: 0, bytes: 0 };
+        monthBuckets[mk].count++;
+        monthBuckets[mk].bytes += bytes;
+      };
+
+      try {
+        const db = await openPhotoDB();
+        await new Promise((resolve) => {
+          const tx = db.transaction(PHOTO_STORE_NAME, 'readonly');
+          const req = tx.objectStore(PHOTO_STORE_NAME).openCursor();
+          req.onsuccess = (e) => {
+            const cursor = e.target.result;
+            if (!cursor) return;
+            const rec = cursor.value;
+            if (rec) {
+              if (rec.trashed) {
+                trashedPhotosCount++;
+                trashedPhotosBytes += estimatePhotoRecordBytes(rec);
+              } else {
+                addLiveRecord(rec);
+              }
+            }
+            cursor.continue();
+          };
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        });
+      } catch (e) {}
+
+      // Добавляем несохранённые фото из оперативной памяти
+      Object.values(orderPhotosCache).forEach(arr => {
+        if (!Array.isArray(arr)) return;
+        arr.forEach(p => { if (p && !p.trashed) addLiveRecord(p); });
+      });
+
+      let browserUsage = null;
+      let browserQuota = null;
+      try {
+        if (navigator.storage && typeof navigator.storage.estimate === 'function') {
+          const est = await navigator.storage.estimate();
+          if (typeof est.usage === 'number') browserUsage = est.usage;
+          if (typeof est.quota === 'number') browserQuota = est.quota;
+        }
+      } catch (e) {}
+
+      const stats = {
+        livePhotosCount,
+        livePhotosBytes,
+        trashedPhotosCount,
+        trashedPhotosBytes,
+        legacyBase64Count,
+        monthBuckets,
+        monthsSorted: Object.keys(monthBuckets).sort().reverse(),
+        browserUsage,
+        browserQuota
+      };
+      storageStatsCache = stats;
+      return stats;
+    }
+
+    // Замена фото в IndexedDB с сохранением новых снимков в компактном Blob и защитой страховочных ID
+    async function replaceAllPhotosInDB(photosList, preserveIdsSet = new Set()) {
       const validList = Array.isArray(photosList) ? photosList : [];
+      const incomingById = new Map();
+      validList.forEach(p => {
+        if (!p || !p.id || !p.orderId) return;
+        const blob = p.blob instanceof Blob ? p.blob : (p.dataUrl ? dataUrlToBlob(p.dataUrl) : null);
+        if (!blob) return;
+        incomingById.set(p.id, {
+          id: p.id,
+          orderId: p.orderId,
+          blob,
+          mime: blob.type || p.mime || 'image/jpeg',
+          size: blob.size,
+          fileName: ensureJpgExtension(p.fileName || 'photo.jpg'),
+          trashed: false,
+          createdAt: p.createdAt || Date.now()
+        });
+      });
+
       try {
         const db = await openPhotoDB();
         await new Promise((resolve, reject) => {
           const tx = db.transaction(PHOTO_STORE_NAME, 'readwrite');
           const store = tx.objectStore(PHOTO_STORE_NAME);
-          store.clear();
-          validList.forEach(p => {
-            store.put({
-              id: p.id,
-              orderId: p.orderId,
-              dataUrl: p.dataUrl,
-              fileName: p.fileName || 'photo.jpg',
-              createdAt: p.createdAt || Date.now()
-            });
-          });
+          const cursorReq = store.openCursor();
+          cursorReq.onsuccess = (e) => {
+            const cursor = e.target.result;
+            if (!cursor) {
+              incomingById.forEach(rec => store.put(rec));
+              return;
+            }
+            const cur = cursor.value;
+            if (cur && incomingById.has(cur.id)) {
+              cursor.update(incomingById.get(cur.id));
+              incomingById.delete(cur.id);
+            } else if (cur && preserveIdsSet.has(cur.id)) {
+              if (!cur.trashed) {
+                cur.trashed = true;
+                cursor.update(cur);
+              }
+            } else {
+              cursor.delete();
+            }
+            cursor.continue();
+          };
           tx.oncomplete = () => resolve();
           tx.onerror = () => reject(tx.error || new Error('Ошибка перезаписи базы фото'));
           tx.onabort = () => reject(tx.error || new Error('Перезапись базы фото отменена'));
         });
 
-        Object.keys(orderPhotosCache).forEach(k => delete orderPhotosCache[k]);
-        Object.keys(orderFilesCache).forEach(k => delete orderFilesCache[k]);
+        clearAllLoadedPhotoCaches();
         unpersistedPhotoIds.clear();
-
-        validList.forEach(p => {
-          const rec = {
-            id: p.id,
-            orderId: p.orderId,
-            dataUrl: p.dataUrl,
-            fileName: p.fileName || 'photo.jpg',
-            createdAt: p.createdAt || Date.now()
-          };
-          if (!orderPhotosCache[p.orderId]) orderPhotosCache[p.orderId] = [];
-          orderPhotosCache[p.orderId].push(rec);
-        });
-        Object.keys(orderPhotosCache).forEach(orderId => {
-          orderPhotosCache[orderId].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-          rebuildOrderFilesCache(orderId);
-        });
         return { ok: true, count: validList.length, error: null };
       } catch (err) {
         console.warn('Ошибка атомарной замены фото в IndexedDB:', err);
+        return { ok: false, count: 0, error: err };
+      }
+    }
+
+    // Восстанавливает видимость фото по списку photoIds из лёгкой локальной автокопии (без дублей)
+    async function applySnapshotPhotoIds(snapshotPhotoIds) {
+      if (!Array.isArray(snapshotPhotoIds)) return { ok: true, count: 0 };
+      const targetIds = new Set(snapshotPhotoIds);
+      try {
+        const allSnapsRefIds = await getSnapshotReferencedPhotoIds();
+        const db = await openPhotoDB();
+        let activeCount = 0;
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(PHOTO_STORE_NAME, 'readwrite');
+          const store = tx.objectStore(PHOTO_STORE_NAME);
+          const req = store.openCursor();
+          req.onsuccess = (e) => {
+            const cursor = e.target.result;
+            if (!cursor) return;
+            const rec = cursor.value;
+            if (rec) {
+              if (targetIds.has(rec.id)) {
+                activeCount++;
+                if (rec.trashed) {
+                  rec.trashed = false;
+                  cursor.update(rec);
+                }
+              } else if (allSnapsRefIds.has(rec.id)) {
+                if (!rec.trashed) {
+                  rec.trashed = true;
+                  cursor.update(rec);
+                }
+              } else {
+                cursor.delete();
+              }
+            }
+            cursor.continue();
+          };
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error || new Error('Ошибка обновления ссылок фото'));
+        });
+        clearAllLoadedPhotoCaches();
+        unpersistedPhotoIds.clear();
+        return { ok: true, count: activeCount };
+      } catch (err) {
+        console.warn('Не удалось восстановить состояние фото по автокопии:', err);
         return { ok: false, count: 0, error: err };
       }
     }
@@ -1878,7 +2421,8 @@
       }
     }
 
-    function compressImageFile(file, maxSide = 1280, quality = 0.78) {
+    // Сжимает изображение в компактный бинарный JPEG Blob (1280 px, q = 0.65)
+    function compressImageFile(file, maxSide = PHOTO_MAX_SIDE, quality = PHOTO_JPEG_QUALITY) {
       return new Promise((resolve, reject) => {
         const objectUrl = URL.createObjectURL(file);
         const img = new Image();
@@ -1899,10 +2443,35 @@
             canvas.width = width;
             canvas.height = height;
             const ctx = canvas.getContext('2d');
+            // Белый фон защищает от чёрной подложки при конвертации PNG с прозрачностью в JPEG
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, width, height);
             ctx.drawImage(img, 0, 0, width, height);
-            const dataUrl = canvas.toDataURL('image/jpeg', quality);
-            URL.revokeObjectURL(objectUrl);
-            resolve(dataUrl);
+
+            const finishFallback = () => {
+              const dataUrl = canvas.toDataURL('image/jpeg', quality);
+              const blob = dataUrlToBlob(dataUrl);
+              URL.revokeObjectURL(objectUrl);
+              resolve({ blob, mime: blob.type || 'image/jpeg', size: blob.size });
+            };
+
+            if (typeof canvas.toBlob === 'function') {
+              canvas.toBlob((blob) => {
+                if (blob && blob.size > 0) {
+                  URL.revokeObjectURL(objectUrl);
+                  resolve({ blob, mime: blob.type || 'image/jpeg', size: blob.size });
+                } else {
+                  try {
+                    finishFallback();
+                  } catch (err) {
+                    URL.revokeObjectURL(objectUrl);
+                    reject(err);
+                  }
+                }
+              }, 'image/jpeg', quality);
+            } else {
+              finishFallback();
+            }
           } catch (err) {
             URL.revokeObjectURL(objectUrl);
             reject(err);
@@ -1931,20 +2500,15 @@
     }
 
     async function saveOrderPhotosToDevice(orderId) {
-      const photos = orderPhotosCache[orderId] || await loadOrderPhotos(orderId);
+      const photos = loadedOrderPhotos.has(orderId) ? (orderPhotosCache[orderId] || []) : await loadOrderPhotos(orderId);
       if (!photos.length) {
         showToast('Нет фото для сохранения');
         return;
       }
       const files = [];
       photos.forEach((p, i) => {
-        try {
-          if (p && p.dataUrl) {
-            files.push(dataUrlToFile(p.dataUrl, p.fileName || `photo_${i + 1}.jpg`));
-          }
-        } catch (err) {
-          console.warn('Не удалось подготовить фото:', err);
-        }
+        const f = photoRecordToFile(p, `photo_${i + 1}.jpg`);
+        if (f) files.push(f);
       });
       if (!files.length) {
         showToast('Не удалось подготовить фотографии');
@@ -2082,13 +2646,14 @@
     async function createSnapshotBackup(kind = 'auto') {
       if (!window.indexedDB) return { ok: false };
       try {
-        const photosRes = await getAllPhotosFromDBWithStatus();
-        const photos = collectAllPhotosIncludingMemory(photosRes.photos);
+        // Лёгкая автокопия: сохраняем только текст и список ID фотографий (без 3× дублирования картинок!)
+        const photoIds = await getAllLivePhotoIds();
         const snapshot = {
           id: `${kind}_${Date.now()}`,
           kind,
           createdAt: Date.now(),
-          payload: { ...appData, _backupVersion: 2, _exportedAt: new Date().toISOString(), photos }
+          photoIds,
+          payload: { ...appData, _backupVersion: 3, _exportedAt: new Date().toISOString() }
         };
         const db = await openAutoBackupDB();
         await new Promise((resolve, reject) => {
@@ -2108,6 +2673,7 @@
         if (kind === 'auto') {
           safeStorageSetStatus(AUTO_BACKUP_LAST_KEY, String(snapshot.createdAt));
         }
+        await cleanupOrphanedTrashedPhotos();
         return { ok: true, snapshot };
       } catch (err) {
         console.warn('Не удалось создать локальный снимок:', err);
@@ -2116,19 +2682,540 @@
     }
 
     async function maybeCreateAutomaticBackup(force = false) {
+      if (autoBackupInProgress || !window.indexedDB || corruptedBootInfo) return;
+      const freq = getAutoBackupFrequency();
+      if (!force && freq === 'off') return;
+
+      const intervalDays = Number(freq) || 7;
+      const intervalMs = intervalDays * 86400000;
+      const lastTs = Number(safeStorageGet(AUTO_BACKUP_LAST_KEY)) || 0;
+      const now = Date.now();
+
+      if (!force && lastTs > 0 && (now - lastTs) < intervalMs) {
+        return;
+      }
+
+      autoBackupInProgress = true;
       try {
-        if (corruptedBootInfo) return;
-        const frequency = getAutoBackupFrequency();
-        if (frequency === 'off' || autoBackupInProgress || !window.indexedDB) return;
-        const intervalMs = Number(frequency) * 24 * 60 * 60 * 1000;
-        const lastAt = Number(safeStorageGet(AUTO_BACKUP_LAST_KEY)) || 0;
-        if (!force && Date.now() - lastAt < intervalMs) return;
-        autoBackupInProgress = true;
         await createSnapshotBackup('auto');
-      } catch (err) {
-        console.warn('Не удалось создать автоматическую копию:', err);
       } finally {
         autoBackupInProgress = false;
+      }
+    }
+
+    async function executeValidatedRestore(rawPayload, validation, sourceLabel, options = {}) {
+      let safetyPhotoIds = new Set();
+      if (!corruptedBootInfo) {
+        const snapRes = await createSnapshotBackup('safety');
+        if (snapRes.ok && snapRes.snapshot && Array.isArray(snapRes.snapshot.photoIds)) {
+          safetyPhotoIds = new Set(snapRes.snapshot.photoIds);
+        }
+      }
+
+      const normalized = normalizeAppData(rawPayload);
+      let serialized;
+      try {
+        serialized = JSON.stringify(normalized);
+      } catch (err) {
+        showToast('Не удалось подготовить данные к восстановлению');
+        return false;
+      }
+
+      const now = Date.now();
+      const idbRes = await writeAppStateToIDB(serialized, now);
+      const writeRes = safeStorageSetStatus(STORAGE_KEY, serialized);
+      if (writeRes.ok) {
+        safeStorageSetStatus(STORAGE_SAVED_AT_KEY, String(now));
+      } else if (!idbRes.ok) {
+        showToast(
+          writeRes.isQuota
+            ? '⚠ Недостаточно памяти браузера для восстановления данных!'
+            : '⚠ Не удалось записать восстановленные данные в браузер!'
+        );
+        return false;
+      }
+
+      let photoResultText = '';
+      if (validation.hasPhotosArray) {
+        const photoRes = await replaceAllPhotosInDB(validation.validPhotos, safetyPhotoIds);
+        if (!photoRes.ok) {
+          appData = normalized;
+          corruptedBootInfo = null;
+          uiState.history = [];
+          applyTheme();
+          closeModal();
+          navigateTo('shifts', {}, { resetHistory: true });
+          showToast('⚠ Данные восстановлены, но заменить фото в базе не удалось');
+          return true;
+        }
+        photoResultText = photoRes.count > 0 ? ` (фото: ${photoRes.count} шт.)` : ' (фото очищены)';
+      } else if (Array.isArray(options.snapshotPhotoIds)) {
+        const snapPhotoRes = await applySnapshotPhotoIds(options.snapshotPhotoIds);
+        photoResultText = snapPhotoRes.ok ? ` (фото: ${snapPhotoRes.count} шт.)` : '';
+      } else {
+        photoResultText = ' (текущие фото сохранены)';
+      }
+
+      appData = normalized;
+      corruptedBootInfo = null;
+      uiState.history = [];
+      applyTheme();
+      closeModal();
+      navigateTo('shifts', {}, { resetHistory: true });
+      showToast(`Восстановлено: ${sourceLabel}${photoResultText}`);
+      return true;
+    }
+
+    function openRestoreConfirmModal(rawPayload, sourceTitle, sourceLabel, options = {}) {
+      const validation = validateBackupPayload(rawPayload);
+      if (!validation.ok) {
+        showToast(`Ошибка: ${validation.error}`);
+        return;
+      }
+      const st = validation.stats;
+      const exportedLabel = st.exportedAt
+        ? new Date(st.exportedAt).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+        : 'не указана';
+
+      const hasSnapPhotoIds = Array.isArray(options.snapshotPhotoIds);
+      const photoLine = validation.hasPhotosArray
+        ? `Фото: ${st.photos} шт.${validation.skippedPhotos > 0 ? ` (пропущено битых: ${validation.skippedPhotos})` : ''}`
+        : (hasSnapPhotoIds
+          ? `Фото по ссылкам снимка: ${options.snapshotPhotoIds.length} шт.`
+          : 'Без фото (текущие фото на устройстве сохранятся)');
+
+      const warningText = validation.hasPhotosArray
+        ? 'Текущие данные и фотографии будут заменены (новые фото сохранятся как компактный JPEG Blob). Перед заменой автоматически сохранится лёгкая страховочная копия.'
+        : (hasSnapPhotoIds
+          ? 'Текущие смены, график, финансы и состав фотографий вернутся к состоянию этого снимка. Перед заменой сохранится страховочная копия.'
+          : 'Текущие смены, график и финансы будут заменены. Перед заменой сохранится страховочная копия.');
+
+      openModal(`
+        <div class="flex items-center justify-between" style="margin-bottom: 12px;">
+          <h3 class="header-title" style="font-size: 17px;">${escapeHtml(sourceTitle)}</h3>
+          <button type="button" data-action="close-modal" class="icon-btn" style="background: var(--bg-card-soft); width: 32px; height: 32px; font-weight: 700;">✕</button>
+        </div>
+        <div class="card-soft flex flex-col gap-1.5" style="margin-bottom: 12px; font-size: 13px;">
+          <div><span class="text-muted">Дата копии:</span> <b>${escapeHtml(exportedLabel)}</b></div>
+          <div><span class="text-muted">Сотрудников:</span> <b>${st.employees}</b> · <span class="text-muted">Смен:</span> <b>${st.shifts}</b> · <span class="text-muted">Заявок:</span> <b>${st.orders}</b></div>
+          <div><span class="text-muted">Операций финансов:</span> <b>${st.financeEntries}</b></div>
+          <div><b>${escapeHtml(photoLine)}</b></div>
+        </div>
+        <p class="text-secondary" style="font-size: 12.5px; line-height: 1.45; margin: 0 0 16px;">${escapeHtml(warningText)}</p>
+        <div class="grid grid-cols-2 gap-2">
+          <button type="button" data-action="close-modal" class="btn btn-soft">Отмена</button>
+          <button type="button" data-action="confirm-modal-ok" class="btn btn-primary">Заменить данные</button>
+        </div>
+      `);
+
+      pendingConfirmAction = () => {
+        executeValidatedRestore(rawPayload, validation, sourceLabel, options);
+      };
+    }
+
+    // =========================================================================
+    // 1Б. ВСТРОЕННЫЙ ZIP-АРХИВАТОР ДЛЯ ФОТО (метод STORE, без сжатия поверх JPEG)
+    // =========================================================================
+    let crc32TableCache = null;
+    function getCrc32Table() {
+      if (crc32TableCache) return crc32TableCache;
+      crc32TableCache = new Uint32Array(256);
+      for (let i = 0; i < 256; i++) {
+        let c = i;
+        for (let k = 0; k < 8; k++) {
+          c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+        }
+        crc32TableCache[i] = c >>> 0;
+      }
+      return crc32TableCache;
+    }
+
+    function crc32Bytes(u8) {
+      const table = getCrc32Table();
+      let c = 0xFFFFFFFF;
+      for (let i = 0; i < u8.length; i++) {
+        c = table[(c ^ u8[i]) & 0xFF] ^ (c >>> 8);
+      }
+      return (c ^ 0xFFFFFFFF) >>> 0;
+    }
+
+    function getDosDateTime(ts) {
+      const d = new Date(ts || Date.now());
+      const year = Math.max(1980, d.getFullYear());
+      const dosDate = ((year - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+      const dosTime = (d.getHours() << 11) | (d.getMinutes() << 5) | Math.floor(d.getSeconds() / 2);
+      return { dosDate, dosTime };
+    }
+
+    function sanitizeZipPathSegment(str) {
+      return String(str || 'item').replace(/[^a-zA-Z0-9._-]/g, '_');
+    }
+
+    function buildZipBlobFromEntries(entries) {
+      if (entries.length >= 65535) {
+        throw new Error('Слишком много файлов для одного ZIP-архива — выберите отдельный месяц');
+      }
+      const enc = new TextEncoder();
+      const bodyParts = [];
+      const cdParts = [];
+      let offset = 0;
+      let cdSize = 0;
+
+      for (const entry of entries) {
+        const nameBytes = enc.encode(entry.path);
+        const { dosDate, dosTime } = getDosDateTime(entry.mtime);
+        const size = entry.blob.size >>> 0;
+        const crc = entry.crc >>> 0;
+
+        const lh = new Uint8Array(30);
+        const lhView = new DataView(lh.buffer);
+        lhView.setUint32(0, 0x04034b50, true);
+        lhView.setUint16(4, 20, true);
+        lhView.setUint16(6, 0x0800, true);
+        lhView.setUint16(8, 0, true);
+        lhView.setUint16(10, dosTime, true);
+        lhView.setUint16(12, dosDate, true);
+        lhView.setUint32(14, crc, true);
+        lhView.setUint32(18, size, true);
+        lhView.setUint32(22, size, true);
+        lhView.setUint16(26, nameBytes.length, true);
+        lhView.setUint16(28, 0, true);
+
+        bodyParts.push(lh, nameBytes, entry.blob);
+
+        const cd = new Uint8Array(46);
+        const cdView = new DataView(cd.buffer);
+        cdView.setUint32(0, 0x02014b50, true);
+        cdView.setUint16(4, 20, true);
+        cdView.setUint16(6, 20, true);
+        cdView.setUint16(8, 0x0800, true);
+        cdView.setUint16(10, 0, true);
+        cdView.setUint16(12, dosTime, true);
+        cdView.setUint16(14, dosDate, true);
+        cdView.setUint32(16, crc, true);
+        cdView.setUint32(20, size, true);
+        cdView.setUint32(24, size, true);
+        cdView.setUint16(28, nameBytes.length, true);
+        cdView.setUint16(30, 0, true);
+        cdView.setUint16(32, 0, true);
+        cdView.setUint16(34, 0, true);
+        cdView.setUint16(36, 0, true);
+        cdView.setUint32(38, 0, true);
+        cdView.setUint32(42, offset >>> 0, true);
+
+        cdParts.push(cd, nameBytes);
+        offset += 30 + nameBytes.length + size;
+        cdSize += 46 + nameBytes.length;
+      }
+
+      const eocd = new Uint8Array(22);
+      const eocdView = new DataView(eocd.buffer);
+      eocdView.setUint32(0, 0x06054b50, true);
+      eocdView.setUint16(4, 0, true);
+      eocdView.setUint16(6, 0, true);
+      eocdView.setUint16(8, entries.length, true);
+      eocdView.setUint16(10, entries.length, true);
+      eocdView.setUint32(12, cdSize >>> 0, true);
+      eocdView.setUint32(16, offset >>> 0, true);
+      eocdView.setUint16(20, 0, true);
+
+      return new Blob([...bodyParts, ...cdParts, eocd], { type: 'application/zip' });
+    }
+
+    async function buildPhotoZipArchive(monthKeyFilter = 'all') {
+      const orderMonthMap = getOrderIdToMonthMap();
+      const matchedRecords = [];
+      const seenIds = new Set();
+
+      try {
+        const db = await openPhotoDB();
+        await new Promise((resolve) => {
+          const tx = db.transaction(PHOTO_STORE_NAME, 'readonly');
+          const req = tx.objectStore(PHOTO_STORE_NAME).openCursor();
+          req.onsuccess = (e) => {
+            const cursor = e.target.result;
+            if (!cursor) return;
+            const rec = cursor.value;
+            if (rec && !rec.trashed) {
+              const mk = getPhotoMonthKey(rec, orderMonthMap);
+              if (monthKeyFilter === 'all' || mk === monthKeyFilter) {
+                matchedRecords.push({ id: rec.id, mk, fromDb: true });
+                seenIds.add(rec.id);
+              }
+            }
+            cursor.continue();
+          };
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        });
+      } catch (e) {}
+
+      const memoryOnly = [];
+      Object.values(orderPhotosCache).forEach(arr => {
+        if (!Array.isArray(arr)) return;
+        arr.forEach(p => {
+          if (p && !p.trashed && !seenIds.has(p.id)) {
+            const mk = getPhotoMonthKey(p, orderMonthMap);
+            if (monthKeyFilter === 'all' || mk === monthKeyFilter) {
+              memoryOnly.push({ rec: p, mk });
+              seenIds.add(p.id);
+            }
+          }
+        });
+      });
+
+      const entries = [];
+      const manifestPhotos = [];
+      let totalPhotoBytes = 0;
+
+      const pushPhotoRecord = async (rec, mk) => {
+        if (!rec || rec.trashed) return;
+        const blob = rec.blob instanceof Blob ? rec.blob : (rec.dataUrl ? dataUrlToBlob(rec.dataUrl) : null);
+        if (!blob || blob.size === 0) return;
+        const u8 = new Uint8Array(await blob.arrayBuffer());
+        const crc = crc32Bytes(u8);
+        const safePath = `photos/${sanitizeZipPathSegment(mk)}/${sanitizeZipPathSegment(rec.orderId)}__${sanitizeZipPathSegment(rec.id)}.jpg`;
+        entries.push({ path: safePath, blob, crc, mtime: rec.createdAt || Date.now() });
+        manifestPhotos.push({
+          id: rec.id,
+          orderId: rec.orderId,
+          fileName: ensureJpgExtension(rec.fileName || 'photo.jpg'),
+          mime: blob.type || rec.mime || 'image/jpeg',
+          size: blob.size,
+          createdAt: rec.createdAt || Date.now(),
+          monthKey: mk,
+          entryPath: safePath
+        });
+        totalPhotoBytes += blob.size;
+      };
+
+      // Читаем по одной фотографии из IndexedDB, чтобы не перегружать ОЗУ телефона
+      if (matchedRecords.length > 0) {
+        const db = await openPhotoDB();
+        for (const item of matchedRecords) {
+          const rec = await new Promise((resolve) => {
+            const tx = db.transaction(PHOTO_STORE_NAME, 'readonly');
+            const r = tx.objectStore(PHOTO_STORE_NAME).get(item.id);
+            r.onsuccess = () => resolve(r.result || null);
+            r.onerror = () => resolve(null);
+          });
+          if (rec) await pushPhotoRecord(rec, item.mk);
+        }
+      }
+
+      for (const mem of memoryOnly) {
+        await pushPhotoRecord(mem.rec, mem.mk);
+      }
+
+      const manifestObj = {
+        _type: 'uchet_smen_photo_zip',
+        _version: 1,
+        monthKey: monthKeyFilter,
+        _exportedAt: new Date().toISOString(),
+        photos: manifestPhotos
+      };
+      const manifestBytes = new TextEncoder().encode(JSON.stringify(manifestObj));
+      entries.push({
+        path: 'manifest.json',
+        blob: new Blob([manifestBytes], { type: 'application/json' }),
+        crc: crc32Bytes(manifestBytes),
+        mtime: Date.now()
+      });
+
+      const zipBlob = buildZipBlobFromEntries(entries);
+      const suffix = monthKeyFilter === 'all' ? `all_${getTodayISO()}` : monthKeyFilter;
+      const fileName = `photo_smeny_${suffix}.zip`;
+
+      let file = null;
+      let canShareZip = false;
+      if (zipBlob.size <= 120 * 1024 * 1024) {
+        try {
+          file = new File([zipBlob], fileName, { type: 'application/zip' });
+          canShareZip = canShareFilesSafe([file]);
+        } catch (e) {
+          canShareZip = false;
+        }
+      }
+
+      return {
+        kind: 'zip',
+        monthKey: monthKeyFilter,
+        fileName,
+        blob: zipBlob,
+        file,
+        jsonFallbackFile: null,
+        canShare: canShareZip,
+        isJsonFallback: false,
+        canSavePicker: typeof window.showSaveFilePicker === 'function',
+        sizeBytes: zipBlob.size,
+        photosCount: manifestPhotos.length,
+        totalPhotoBytes
+      };
+    }
+
+    async function parsePhotoZipFile(file) {
+      const tailLen = Math.min(file.size, 65558);
+      const tailBuf = await file.slice(file.size - tailLen, file.size).arrayBuffer();
+      const tailView = new DataView(tailBuf);
+      let eocdPos = -1;
+      for (let i = tailView.byteLength - 22; i >= 0; i--) {
+        if (tailView.getUint32(i, true) === 0x06054b50) {
+          eocdPos = i;
+          break;
+        }
+      }
+      if (eocdPos < 0) {
+        throw new Error('Файл не является корректным ZIP-архивом');
+      }
+
+      const totalEntries = tailView.getUint16(eocdPos + 10, true);
+      const cdSize = tailView.getUint32(eocdPos + 12, true);
+      const cdOffset = tailView.getUint32(eocdPos + 16, true);
+      if (cdOffset + cdSize > file.size) {
+        throw new Error('Повреждённое оглавление ZIP-архива');
+      }
+
+      const cdBuf = await file.slice(cdOffset, cdOffset + cdSize).arrayBuffer();
+      const cdView = new DataView(cdBuf);
+      const cdU8 = new Uint8Array(cdBuf);
+      const dec = new TextDecoder('utf-8');
+      const entryMap = new Map();
+
+      let pos = 0;
+      for (let i = 0; i < totalEntries; i++) {
+        if (pos + 46 > cdView.byteLength || cdView.getUint32(pos, true) !== 0x02014b50) {
+          throw new Error('Повреждённая запись в ZIP-архиве');
+        }
+        const compression = cdView.getUint16(pos + 10, true);
+        const compSize = cdView.getUint32(pos + 20, true);
+        const fnLen = cdView.getUint16(pos + 28, true);
+        const extraLen = cdView.getUint16(pos + 30, true);
+        const commentLen = cdView.getUint16(pos + 32, true);
+        const localOffset = cdView.getUint32(pos + 42, true);
+        const entryName = dec.decode(cdU8.subarray(pos + 46, pos + 46 + fnLen));
+        pos += 46 + fnLen + extraLen + commentLen;
+
+        if (compression !== 0) {
+          throw new Error('Поддерживаются только фото-архивы .zip, созданные этим приложением (метод STORE)');
+        }
+        entryMap.set(entryName, { compSize, localOffset });
+      }
+
+      const getEntryBlob = async (entryName) => {
+        const meta = entryMap.get(entryName);
+        if (!meta) return null;
+        const lhBuf = await file.slice(meta.localOffset, meta.localOffset + 30).arrayBuffer();
+        const lhView = new DataView(lhBuf);
+        if (lhView.getUint32(0, true) !== 0x04034b50) return null;
+        const fnLenL = lhView.getUint16(26, true);
+        const extraLenL = lhView.getUint16(28, true);
+        const dataStart = meta.localOffset + 30 + fnLenL + extraLenL;
+        return file.slice(dataStart, dataStart + meta.compSize);
+      };
+
+      const manifestBlob = await getEntryBlob('manifest.json');
+      if (!manifestBlob) {
+        throw new Error('В ZIP-архиве не найден manifest.json приложения');
+      }
+      const manifest = JSON.parse(await manifestBlob.text());
+      if (!manifest || manifest._type !== 'uchet_smen_photo_zip' || !Array.isArray(manifest.photos)) {
+        throw new Error('Неподходящий формат manifest.json в архиве фото');
+      }
+
+      return { manifest, getEntryBlob };
+    }
+
+    async function importPhotosFromZipRecords(parsedZip) {
+      const { manifest, getEntryBlob } = parsedZip;
+      const list = manifest.photos;
+      let importedCount = 0;
+      let skippedCount = 0;
+      const batchSize = 20;
+
+      const db = await openPhotoDB();
+      for (let start = 0; start < list.length; start += batchSize) {
+        const chunk = list.slice(start, start + batchSize);
+        const prepared = [];
+        for (const meta of chunk) {
+          if (!meta || typeof meta.id !== 'string' || typeof meta.orderId !== 'string' || typeof meta.entryPath !== 'string') {
+            skippedCount++;
+            continue;
+          }
+          const rawBlob = await getEntryBlob(meta.entryPath);
+          if (!rawBlob || rawBlob.size === 0) {
+            skippedCount++;
+            continue;
+          }
+          const mime = meta.mime || 'image/jpeg';
+          const typedBlob = new Blob([rawBlob], { type: mime });
+          prepared.push({
+            id: meta.id,
+            orderId: meta.orderId,
+            blob: typedBlob,
+            mime,
+            size: typedBlob.size,
+            fileName: ensureJpgExtension(meta.fileName || 'photo.jpg'),
+            trashed: false,
+            createdAt: Number(meta.createdAt) || Date.now()
+          });
+        }
+        if (prepared.length > 0) {
+          await new Promise((resolve, reject) => {
+            const tx = db.transaction(PHOTO_STORE_NAME, 'readwrite');
+            const store = tx.objectStore(PHOTO_STORE_NAME);
+            prepared.forEach(rec => store.put(rec));
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error || new Error('Ошибка импорта фото'));
+          });
+          importedCount += prepared.length;
+        }
+      }
+
+      clearAllLoadedPhotoCaches();
+      render();
+      showToast(`Загружено фото из ZIP: ${importedCount} шт.${skippedCount > 0 ? ` (пропущено: ${skippedCount})` : ''}`);
+    }
+
+    async function openImportPhotoZipModal(file) {
+      showToast('Проверка ZIP-архива...');
+      try {
+        const parsed = await parsePhotoZipFile(file);
+        const m = parsed.manifest;
+        const periodLabel = m.monthKey && m.monthKey !== 'all' ? formatMonthYear(m.monthKey) : 'Все месяцы';
+        const exportedLabel = m._exportedAt
+          ? new Date(m._exportedAt).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })
+          : 'не указана';
+
+        openModal(`
+          <div class="flex items-center justify-between" style="margin-bottom: 12px;">
+            <h3 class="header-title" style="font-size: 17px;">Загрузить фото из ZIP?</h3>
+            <button type="button" data-action="close-modal" class="icon-btn" style="background: var(--bg-card-soft); width: 32px; height: 32px; font-weight: 700;">✕</button>
+          </div>
+          <div class="card-soft flex flex-col gap-1.5" style="margin-bottom: 12px; font-size: 13px;">
+            <div><span class="text-muted">Файл:</span> <b>${escapeHtml(file.name || 'photo.zip')}</b></div>
+            <div><span class="text-muted">Период:</span> <b>${escapeHtml(periodLabel)}</b> · <span class="text-muted">Размер:</span> <b>${escapeHtml(formatFileSize(file.size))}</b></div>
+            <div><span class="text-muted">Дата архива:</span> <b>${escapeHtml(exportedLabel)}</b></div>
+            <div><span class="text-muted">Фотографий:</span> <b>${m.photos.length} шт.</b></div>
+          </div>
+          <p class="text-secondary" style="font-size: 12.5px; line-height: 1.45; margin: 0 0 16px;">
+            Фотографии будут <b>добавлены к текущим</b> (удобно восстанавливать несколько месячных архивов подряд). Текст смен и заявок не изменяется.
+          </p>
+          <div class="grid grid-cols-2 gap-2">
+            <button type="button" data-action="close-modal" class="btn btn-soft">Отмена</button>
+            <button type="button" data-action="confirm-modal-ok" class="btn btn-emerald">Загрузить фото</button>
+          </div>
+        `);
+
+        pendingConfirmAction = () => {
+          showToast('Импорт фотографий из ZIP...');
+          importPhotosFromZipRecords(parsed).catch(err => {
+            console.warn('Ошибка импорта фото ZIP:', err);
+            showToast('Не удалось импортировать фотографии из архива');
+          });
+        };
+      } catch (err) {
+        console.warn('Ошибка чтения ZIP:', err);
+        showToast(`Ошибка ZIP: ${(err && err.message) || 'не удалось прочитать файл'}`);
       }
     }
 
@@ -2567,6 +3654,13 @@
 
     function saveAppData(options = {}) {
       const { silent = false } = options;
+      if (saveDebounceTimer) {
+        clearTimeout(saveDebounceTimer);
+        saveDebounceTimer = null;
+      }
+      saveDirty = false;
+      userEditedSinceBoot = true;
+
       let serialized;
       try {
         serialized = JSON.stringify(appData);
@@ -2576,23 +3670,65 @@
         return { ok: false, isQuota: false, error: err };
       }
 
+      const savedAt = Date.now();
       const res = safeStorageSetStatus(STORAGE_KEY, serialized);
-      if (!res.ok) {
-        console.warn('Не удалось сохранить данные в localStorage:', res.error);
-        const now = Date.now();
-        if (!silent && now - lastSaveWarnAt > 3500) {
-          lastSaveWarnAt = now;
-          showToast(
-            res.isQuota
-              ? '⚠ Память браузера заполнена! Сохранение не выполнено — выгрузите копию в облако'
-              : '⚠ Не удалось сохранить данные в браузере!'
-          );
-        }
-        return res;
+
+      // Дублируем текстовую базу в IndexedDB — автоматически снимает потолок 5 МБ localStorage
+      const idbPromise = writeAppStateToIDB(serialized, savedAt);
+
+      if (res.ok) {
+        safeStorageSetStatus(STORAGE_SAVED_AT_KEY, String(savedAt));
+        maybeCreateAutomaticBackup(false);
+        return { ok: true, isQuota: false, error: null };
       }
 
-      maybeCreateAutomaticBackup(false);
-      return { ok: true, isQuota: false, error: null };
+      if (res.isQuota && window.indexedDB) {
+        idbPromise.then(idbRes => {
+          if (idbRes.ok) {
+            if (!idbOverflowNoticeShown && !silent) {
+              idbOverflowNoticeShown = true;
+              showToast('Текстовая база перешла в расширенное хранилище (IndexedDB)');
+            }
+            maybeCreateAutomaticBackup(false);
+          } else if (!silent) {
+            showToast('⚠ Память браузера заполнена! Сохранение не выполнено — выгрузите копию в облако');
+          }
+        });
+        return { ok: true, isQuota: true, error: null, idbFallback: true };
+      }
+
+      console.warn('Не удалось сохранить данные в localStorage:', res.error);
+      const now = Date.now();
+      if (!silent && now - lastSaveWarnAt > 3500) {
+        lastSaveWarnAt = now;
+        showToast(
+          res.isQuota
+            ? '⚠ Память браузера заполнена! Сохранение не выполнено — выгрузите копию в облако'
+            : '⚠ Не удалось сохранить данные в браузере!'
+        );
+      }
+      return res;
+    }
+
+    function scheduleDebouncedSave(delay = 350) {
+      saveDirty = true;
+      userEditedSinceBoot = true;
+      if (saveDebounceTimer) clearTimeout(saveDebounceTimer);
+      saveDebounceTimer = setTimeout(() => {
+        saveDebounceTimer = null;
+        if (saveDirty) saveAppData({ silent: false });
+      }, delay);
+    }
+
+    function flushPendingSave(options = {}) {
+      if (saveDebounceTimer) {
+        clearTimeout(saveDebounceTimer);
+        saveDebounceTimer = null;
+      }
+      if (saveDirty) {
+        return saveAppData(options);
+      }
+      return { ok: true, isQuota: false, error: null, skipped: true };
     }
 
     let appData = loadAppData();
@@ -3003,6 +4139,7 @@
     }
 
     function navigateTo(screen, params = {}, options = {}) {
+      flushPendingSave({ silent: true });
       const currentSnap = captureNavSnapshot();
       const targetSnap = { ...currentSnap, ...params, screen };
 
@@ -3034,6 +4171,7 @@
     }
 
     function goBackHistory() {
+      flushPendingSave({ silent: true });
       if (uiState.history.length === 0) {
         navigateTo('shifts', {}, { resetHistory: true });
         return;
@@ -3115,10 +4253,9 @@
       copyTextToClipboard(reportText, true);
 
       const cachedPhotos = orderPhotosCache[order.id];
-      const cachedFiles = orderFilesCache[order.id];
 
-      if (cachedPhotos !== undefined) {
-        const files = Array.isArray(cachedFiles) ? cachedFiles : rebuildOrderFilesCache(order.id);
+      if (loadedOrderPhotos.has(order.id)) {
+        const files = rebuildOrderFilesCache(order.id);
         if (files.length === 0) {
           showToast('Текст отчёта скопирован — вставьте его в Telegram');
           return;
@@ -3200,7 +4337,7 @@
           </div>
         ` : ''}
         <div style="border-radius: 16px; overflow: hidden; background: #020617; display: flex; align-items: center; justify-content: center; margin-bottom: 12px;">
-          <img src="${photo.dataUrl}" alt="Фото заявки" style="max-height: 62dvh; width: auto; object-fit: contain;" />
+          <img src="${getPhotoDisplayUrl(photo)}" alt="Фото заявки" style="max-height: 62dvh; width: auto; object-fit: contain;" />
         </div>
         <div class="grid grid-cols-2 gap-2">
           <button type="button" data-action="delete-order-photo" data-order-id="${escapeHtml(orderId)}" data-photo-id="${escapeHtml(photoId)}" class="btn btn-rose-soft">
@@ -3406,48 +4543,53 @@
         : `${uiState.financeMonthKey}-01`;
 
       openModal(`
-        <div class="flex items-start justify-between gap-2" style="margin-bottom: 16px;">
-          <div>
-            <h3 class="header-title" style="font-size: 19px;">Новая операция</h3>
-            <div class="text-muted" style="font-size: 12.5px; margin-top: 3px;">${formatMonthYear(uiState.financeMonthKey)}</div>
-          </div>
+        <div class="flex items-center justify-between" style="margin-bottom: 14px;">
+          <h3 class="header-title" style="font-size: 18px;">Новая операция · ${formatMonthYear(uiState.financeMonthKey)}</h3>
           <button type="button" data-action="close-modal" class="icon-btn" style="background: var(--bg-card-soft); width: 32px; height: 32px; font-weight: 700;">✕</button>
-        </div>
-
-        <input id="fin-entry-type" type="hidden" value="expense" />
-
-        <div class="fin-field" style="margin-bottom: 14px;">
-          <div class="fin-field-label">Тип операции</div>
-          <div class="grid grid-cols-2 gap-2">
-            <button type="button" data-action="select-fin-type" data-fin-type="expense"
-              class="fin-type-btn btn" style="padding: 11px 10px; border-radius: 13px; background: var(--rose-soft); border: 1px solid var(--rose); color: var(--rose-text);">− Расход</button>
-            <button type="button" data-action="select-fin-type" data-fin-type="cash"
-              class="fin-type-btn btn btn-soft" style="padding: 11px 10px; border-radius: 13px;">+ Наличка</button>
-            <button type="button" data-action="select-fin-type" data-fin-type="advance"
-              class="fin-type-btn btn btn-soft" style="padding: 11px 10px; border-radius: 13px;">− Аванс</button>
-            <button type="button" data-action="select-fin-type" data-fin-type="salary"
-              class="fin-type-btn btn btn-soft" style="padding: 11px 10px; border-radius: 13px;">+ ЗП</button>
-          </div>
-          <div id="fin-type-hint" class="fin-type-hint">${FIN_TYPE_HINTS.expense}</div>
         </div>
 
         <div class="fin-modal-stack">
           <div class="fin-field">
+            <label class="fin-field-label">Тип операции</label>
+            <input type="hidden" id="fin-entry-type" value="expense" />
+            <div class="grid grid-cols-2 gap-2">
+              <button type="button" data-action="select-fin-type" data-fin-type="expense" class="fin-type-btn btn" style="padding: 11px 10px; border-radius: 13px; background: var(--rose-soft); border: 1px solid var(--rose); color: var(--rose-text);">
+                Расход
+              </button>
+              <button type="button" data-action="select-fin-type" data-fin-type="cash" class="fin-type-btn btn btn-soft" style="padding: 11px 10px; border-radius: 13px;">
+                Наличка
+              </button>
+              <button type="button" data-action="select-fin-type" data-fin-type="advance" class="fin-type-btn btn btn-soft" style="padding: 11px 10px; border-radius: 13px;">
+                Аванс
+              </button>
+              <button type="button" data-action="select-fin-type" data-fin-type="salary" class="fin-type-btn btn btn-soft" style="padding: 11px 10px; border-radius: 13px;">
+                ЗП
+              </button>
+            </div>
+            <div id="fin-type-hint" class="fin-type-hint">${FIN_TYPE_HINTS.expense}</div>
+          </div>
+
+          <div class="fin-field">
             <label for="fin-entry-amount" class="fin-field-label">Сумма</label>
             <div class="fin-input-wrap">
-              <input id="fin-entry-amount" type="number" inputmode="decimal" placeholder="0" style="font-size: 22px; font-weight: 800; font-variant-numeric: tabular-nums;" />
+              <input id="fin-entry-amount" type="number" inputmode="decimal" placeholder="0" style="font-size: 18px; font-weight: 800;" />
               <span class="fin-input-unit">₽</span>
             </div>
           </div>
+
           <div class="fin-field">
             <label for="fin-entry-date" class="fin-field-label">Дата</label>
-            <input id="fin-entry-date" type="date" value="${defaultDate}" class="input-field" style="padding: 11px 13px; font-size: 14.5px;" />
+            <input id="fin-entry-date" type="date" value="${escapeHtml(defaultDate)}" class="input-field" style="padding: 10px 14px;" />
           </div>
+
           <div class="fin-field">
-            <label for="fin-entry-note" class="fin-field-label">Комментарий <span class="text-muted" style="font-weight: 500;">(необязательно)</span></label>
-            <input id="fin-entry-note" type="text" placeholder="Например: расходники, аванс на карту" class="input-field" style="padding: 11px 13px; font-size: 14.5px; font-weight: 500;" />
+            <label for="fin-entry-note" class="fin-field-label">Комментарий</label>
+            <input id="fin-entry-note" type="text" placeholder="Например: аванс, заправка, покупка..." class="input-field" style="padding: 10px 14px; font-weight: 500;" />
           </div>
-          <button type="button" data-action="save-fin-entry" class="btn btn-primary w-full" style="padding: 14px; font-size: 15px; margin-top: 2px;">Сохранить операцию</button>
+
+          <button type="button" data-action="save-fin-entry" class="btn btn-primary w-full" style="padding: 13px; margin-top: 2px;">
+            Сохранить операцию
+          </button>
         </div>
       `);
     }
@@ -3455,37 +4597,125 @@
     function openFuelModal() {
       const store = getEmployeeStore();
       const cfg = store.fuelSettings[uiState.financeMonthKey] || { price: 60, consumption: 9.5 };
+      const fin = calcMonthFinance(uiState.financeMonthKey);
+
       openModal(`
-        <div class="flex items-start justify-between gap-2" style="margin-bottom: 16px;">
-          <div>
-            <h3 class="header-title" style="font-size: 18px;">Расчёт бензина</h3>
-            <div class="text-muted" style="font-size: 12.5px; margin-top: 3px;">${formatMonthYear(uiState.financeMonthKey)}</div>
-          </div>
+        <div class="flex items-center justify-between" style="margin-bottom: 14px;">
+          <h3 class="header-title" style="font-size: 18px;">Бензин · ${formatMonthYear(uiState.financeMonthKey)}</h3>
           <button type="button" data-action="close-modal" class="icon-btn" style="background: var(--bg-card-soft); width: 32px; height: 32px; font-weight: 700;">✕</button>
         </div>
+
         <div class="fin-modal-stack">
           <div class="fin-field">
-            <label for="fuel-price-input" class="fin-field-label">Средняя цена за 1 литр</label>
+            <label for="fuel-price-input" class="fin-field-label">Цена за литр</label>
             <div class="fin-input-wrap">
-              <input id="fuel-price-input" type="number" inputmode="decimal" step="0.1" value="${cfg.price}" style="font-size: 20px; font-weight: 800; font-variant-numeric: tabular-nums;" />
-              <span class="fin-input-unit">₽/л</span>
+              <input id="fuel-price-input" type="number" inputmode="decimal" step="0.1" value="${cfg.price}" style="font-size: 17px; font-weight: 800;" />
+              <span class="fin-input-unit">₽ / л</span>
             </div>
           </div>
+
           <div class="fin-field">
-            <label for="fuel-cons-input" class="fin-field-label">Средний расход на 100 км</label>
+            <label for="fuel-cons-input" class="fin-field-label">Расход на 100 км</label>
             <div class="fin-input-wrap">
-              <input id="fuel-cons-input" type="number" inputmode="decimal" step="0.1" value="${cfg.consumption}" style="font-size: 20px; font-weight: 800; font-variant-numeric: tabular-nums;" />
+              <input id="fuel-cons-input" type="number" inputmode="decimal" step="0.1" value="${cfg.consumption}" style="font-size: 17px; font-weight: 800;" />
               <span class="fin-input-unit">л / 100 км</span>
             </div>
           </div>
-          <button type="button" data-action="save-fuel-settings" class="btn btn-primary w-full" style="padding: 14px; font-size: 15px; margin-top: 2px;">Сохранить настройки</button>
+
+          <div class="card-soft text-muted" style="font-size: 12px; line-height: 1.4;">
+            Пробег за месяц: <b class="text-main">${fin.totalKm} км</b>. Примерный расход за месяц: <b class="text-main">~${formatMoney(fin.fuelCost)} ₽</b>.
+          </div>
+
+          <button type="button" data-action="save-fuel-settings" class="btn btn-primary w-full" style="padding: 13px;">
+            Сохранить настройки
+          </button>
         </div>
       `);
     }
 
+    async function buildLightTextBackupArchive() {
+      let shiftsCount = 0;
+      let ordersCount = 0;
+      appData.employees.forEach(emp => {
+        const st = appData.dataByEmployee[emp.id];
+        if (st && Array.isArray(st.shifts)) {
+          shiftsCount += st.shifts.length;
+          st.shifts.forEach(s => {
+            ordersCount += (s.orders || []).length;
+          });
+        }
+      });
+
+      const payload = {
+        ...appData,
+        _backupVersion: 3,
+        _exportedAt: new Date().toISOString()
+      };
+      const jsonStr = JSON.stringify(payload);
+      const fileName = `data_smeny_${getTodayISO()}.json`;
+      const blob = new Blob([jsonStr], { type: 'application/json' });
+
+      let file = null;
+      let canShareJson = false;
+      let canShareTxt = false;
+      let jsonFallbackFile = null;
+
+      try {
+        file = new File([blob], fileName, { type: 'application/json' });
+        canShareJson = canShareFilesSafe([file]);
+      } catch (e) {
+        canShareJson = false;
+      }
+      if (!canShareJson) {
+        try {
+          const txtBlob = new Blob([jsonStr], { type: 'text/plain' });
+          jsonFallbackFile = new File([txtBlob], `${fileName}.txt`, { type: 'text/plain' });
+          canShareTxt = canShareFilesSafe([jsonFallbackFile]);
+        } catch (e) {
+          canShareTxt = false;
+        }
+      }
+
+      return {
+        kind: 'light',
+        payload,
+        fileName,
+        blob,
+        file,
+        jsonFallbackFile,
+        canShare: canShareJson || canShareTxt,
+        isJsonFallback: !canShareJson && canShareTxt,
+        canSavePicker: typeof window.showSaveFilePicker === 'function',
+        sizeBytes: blob.size,
+        employeesCount: appData.employees.length,
+        shiftsCount,
+        ordersCount,
+        photosCount: 0,
+        fromMemoryFallback: false
+      };
+    }
+
     async function buildBackupArchive() {
-      const photosRes = await getAllPhotosFromDBWithStatus();
-      const allPhotos = collectAllPhotosIncludingMemory(photosRes.photos);
+      const photosRes = await getAllPhotosFromDBWithStatus(false);
+      const rawPhotos = collectAllPhotosIncludingMemory(photosRes.photos);
+      const serializedPhotos = [];
+      for (const p of rawPhotos) {
+        if (!p || p.trashed) continue;
+        let dataUrl = p.dataUrl || '';
+        if (!dataUrl && p.blob instanceof Blob) {
+          dataUrl = await blobToDataUrl(p.blob);
+        }
+        if (isValidImageDataUrl(dataUrl)) {
+          serializedPhotos.push({
+            id: p.id,
+            orderId: p.orderId,
+            dataUrl,
+            fileName: ensureJpgExtension(p.fileName || 'photo.jpg'),
+            createdAt: p.createdAt || Date.now()
+          });
+        }
+      }
+
       let shiftsCount = 0;
       let ordersCount = 0;
       appData.employees.forEach(emp => {
@@ -3502,7 +4732,7 @@
         ...appData,
         _backupVersion: 2,
         _exportedAt: new Date().toISOString(),
-        photos: allPhotos
+        photos: serializedPhotos
       };
       const jsonStr = JSON.stringify(payload);
       const fileName = `backup_smeny_${getTodayISO()}.json`;
@@ -3531,6 +4761,7 @@
       }
 
       return {
+        kind: 'full',
         payload,
         fileName,
         blob,
@@ -3543,30 +4774,220 @@
         employeesCount: appData.employees.length,
         shiftsCount,
         ordersCount,
-        photosCount: allPhotos.length,
+        photosCount: serializedPhotos.length,
         fromMemoryFallback: photosRes.fromMemoryFallback
       };
     }
 
     function updateCloudReminderHints() {
       const rem = getCloudReminderStatus();
-      const cloudHintEl = document.getElementById('cloud-backup-last-hint');
-      if (cloudHintEl) {
-        cloudHintEl.className = rem.due ? 'text-amber' : 'text-muted';
-        cloudHintEl.textContent = rem.lastAt
-          ? `${rem.due ? '⚠ ' : ''}Последняя выгрузка: ${formatDateTimeShort(rem.lastAt)}`
-          : '⚠ Выгрузка в облако ещё не выполнялась';
+      const label = rem.lastAt
+        ? `${rem.due ? '⚠ ' : ''}Последняя выгрузка: ${formatDateTimeShort(rem.lastAt)}`
+        : '⚠ Выгрузка в облако ещё не выполнялась';
+      const cloudHint = document.getElementById('cloud-backup-last-hint');
+      if (cloudHint) {
+        cloudHint.textContent = label;
+        cloudHint.className = `${rem.due ? 'text-amber' : 'text-muted'}`;
+        cloudHint.style.fontSize = '11px';
+        cloudHint.style.fontWeight = '600';
       }
-      const transferHintEl = document.getElementById('transfer-external-hint');
-      if (transferHintEl) {
-        transferHintEl.className = rem.due ? 'text-amber' : 'text-muted';
-        transferHintEl.textContent = rem.lastAt
+      const transferHint = document.getElementById('transfer-external-hint');
+      if (transferHint) {
+        transferHint.textContent = rem.lastAt
           ? `${rem.due ? '⚠ ' : ''}Последняя выгрузка файла: ${formatDateTimeShort(rem.lastAt)}`
-          : '⚠ Файл .json на устройство ещё не выгружался';
+          : 'Файл .json на устройство ещё не выгружался';
+        transferHint.className = `${rem.due ? 'text-amber' : 'text-muted'}`;
+        transferHint.style.fontSize = '11px';
+        transferHint.style.fontWeight = '600';
       }
     }
 
-    function openCloudBackupModal() {
+    function renderCloudBackupActionButtons(archive, isZip) {
+      const buttons = [];
+      const extLabel = isZip ? '.zip' : '.json';
+
+      if (archive.canShare) {
+        buttons.push(`
+          <button type="button" data-action="cloud-backup-share" class="cloud-action-btn" style="background: var(--blue); color: #ffffff; box-shadow: 0 8px 18px -6px rgba(37, 99, 235, 0.52);">
+            <span class="cloud-action-icon" style="background: rgba(255, 255, 255, 0.18); color: #ffffff;">
+              <svg width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.1" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M8.684 13.342C8.886 12.938 9 12.482 9 12c0-.482-.114-.938-.316-1.342m0 2.684a3 3 0 110-2.684m0 2.684l6.632 3.316m-6.632-6l6.632-3.316m0 0a3 3 0 105.367-2.684 3 3 0 00-5.367 2.684zm0 9.316a3 3 0 105.368 2.684 3 3 0 00-5.368-2.684z" />
+              </svg>
+            </span>
+            <span class="min-w-0 flex-1">
+              <span style="display: block; font-size: 14px; font-weight: 800; line-height: 1.2;">Отправить в облако / Поделиться</span>
+              <span style="display: block; font-size: 11.5px; opacity: 0.88; margin-top: 2px;">Яндекс Диск, Google Диск, iCloud, Telegram</span>
+            </span>
+          </button>
+        `);
+      }
+
+      if (archive.canSavePicker) {
+        const usePrimaryStyle = !archive.canShare;
+        buttons.push(`
+          <button type="button" data-action="cloud-backup-picker" class="cloud-action-btn" style="background: ${usePrimaryStyle ? 'var(--blue)' : 'var(--emerald)'}; color: #ffffff; box-shadow: 0 8px 18px -6px rgba(5, 150, 105, 0.42);">
+            <span class="cloud-action-icon" style="background: rgba(255, 255, 255, 0.18); color: #ffffff;">
+              <svg width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.1" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z" />
+              </svg>
+            </span>
+            <span class="min-w-0 flex-1">
+              <span style="display: block; font-size: 14px; font-weight: 800; line-height: 1.2;">Выбрать папку / флешку / телефон</span>
+              <span style="display: block; font-size: 11.5px; opacity: 0.88; margin-top: 2px;">Сохранит чистый ${extLabel} туда, куда укажете</span>
+            </span>
+          </button>
+        `);
+      }
+
+      const downloadIsPrimary = !archive.canShare && !archive.canSavePicker;
+      buttons.push(`
+        <button type="button" data-action="cloud-backup-download" class="cloud-action-btn" style="background: ${downloadIsPrimary ? 'var(--emerald)' : 'var(--bg-card)'}; color: ${downloadIsPrimary ? '#ffffff' : 'var(--text-main)'}; border: ${downloadIsPrimary ? '0' : '1px solid var(--border-main)'};">
+          <span class="cloud-action-icon" style="background: ${downloadIsPrimary ? 'rgba(255,255,255,0.18)' : 'var(--bg-card-soft)'}; color: ${downloadIsPrimary ? '#ffffff' : 'var(--text-secondary)'};">
+            <svg width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.1" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M7 10l5 5 5-5M12 15V3" />
+            </svg>
+          </span>
+          <span class="min-w-0 flex-1">
+            <span style="display: block; font-size: 14px; font-weight: 800; line-height: 1.2;">Скачать файл на устройство (${extLabel})</span>
+            <span style="display: block; font-size: 11.5px; opacity: 0.78; margin-top: 2px;">Сохранить в «Загрузки» / «Файлы»</span>
+          </span>
+        </button>
+      `);
+
+      return buttons.join('');
+    }
+
+    function refreshCloudBackupContent() {
+      const seq = ++cloudBackupBuildSeq;
+      cloudBackupCache = null;
+
+      const contentEl = document.getElementById('cloud-backup-mode-content');
+      if (!contentEl) return;
+
+      document.querySelectorAll('[data-action="cloud-switch-mode"]').forEach(btn => {
+        const mode = btn.getAttribute('data-mode');
+        btn.className = `btn-pill ${mode === cloudBackupMode ? 'active-dark' : ''}`;
+      });
+
+      const stats = storageStatsCache;
+      const isZip = cloudBackupMode === 'zip';
+      const isFull = cloudBackupMode === 'full';
+      const fullTooLarge = Boolean(stats && stats.livePhotosBytes > MAX_FULL_JSON_PHOTO_BYTES);
+
+      if (isFull && fullTooLarge) {
+        contentEl.innerHTML = `
+          <div class="card-amber text-amber flex flex-col gap-1.5" style="font-size: 12.5px; line-height: 1.4;">
+            <b>Архив с фото стал слишком крупным для одного .json (${escapeHtml(formatFileSize(stats.livePhotosBytes))}).</b>
+            <span>Чтобы браузер не выдал ошибку памяти, используйте связку: <b>«Текст (.json)»</b> + <b>«Фото (.zip)»</b> по месяцам.</span>
+          </div>
+          <div class="grid grid-cols-2 gap-2">
+            <button type="button" data-action="cloud-switch-mode" data-mode="light" class="btn btn-primary" style="font-size: 12.5px; padding: 10px;">Текст (.json)</button>
+            <button type="button" data-action="cloud-switch-mode" data-mode="zip" class="btn btn-emerald" style="font-size: 12.5px; padding: 10px;">Фото (.zip)</button>
+          </div>
+        `;
+        return;
+      }
+
+      if (isZip) {
+        const months = stats ? stats.monthsSorted : [];
+        if (cloudZipMonthKey !== 'all' && !months.includes(cloudZipMonthKey)) {
+          cloudZipMonthKey = months[0] || 'all';
+        }
+        if (months.length === 0) {
+          contentEl.innerHTML = `
+            <div class="card-soft text-center" style="padding: 20px 12px; font-size: 13px;">
+              <div class="text-secondary" style="font-weight: 700;">Фотографий пока нет</div>
+              <div class="text-muted" style="font-size: 12px; margin-top: 4px;">Добавьте фото в заявки, чтобы выгружать их по месяцам в ZIP</div>
+            </div>
+          `;
+          return;
+        }
+      }
+
+      const monthSelectHtml = isZip && stats && stats.monthsSorted.length > 0 ? `
+        <div class="flex flex-col gap-1.5">
+          <label for="cloud-zip-month" class="section-label">Период архива фото</label>
+          <select id="cloud-zip-month" data-change="cloud-zip-month" class="input-field" style="padding: 9px 11px; font-size: 13px;">
+            ${stats.monthsSorted.map(mk => {
+              const b = stats.monthBuckets[mk];
+              return `<option value="${mk}" ${cloudZipMonthKey === mk ? 'selected' : ''}>${escapeHtml(formatMonthYear(mk))} — ${b.count} фото (~${escapeHtml(formatFileSize(b.bytes))})</option>`;
+            }).join('')}
+            <option value="all" ${cloudZipMonthKey === 'all' ? 'selected' : ''}>Все месяцы — ${stats.livePhotosCount} фото (~${escapeHtml(formatFileSize(stats.livePhotosBytes))})</option>
+          </select>
+        </div>
+      ` : '';
+
+      contentEl.innerHTML = `
+        ${monthSelectHtml}
+        <div id="cloud-backup-build-area" class="card-soft text-center" style="padding: 20px 12px; font-size: 13px;">
+          <div class="text-secondary" style="font-weight: 700;">${isZip ? 'Упаковка фото в ZIP…' : 'Сборка резервной копии…'}</div>
+          <div class="text-muted" style="font-size: 11.5px; margin-top: 3px;">Обычно занимает 1–3 секунды</div>
+        </div>
+      `;
+
+      const builderPromise = isZip
+        ? buildPhotoZipArchive(cloudZipMonthKey)
+        : (isFull ? buildBackupArchive() : buildLightTextBackupArchive());
+
+      builderPromise
+        .then(archive => {
+          if (seq !== cloudBackupBuildSeq) return;
+          cloudBackupCache = archive;
+          const areaEl = document.getElementById('cloud-backup-build-area');
+          if (!areaEl) return;
+
+          const sizeLabel = formatFileSize(archive.sizeBytes);
+          const lastZipTs = Number(safeStorageGet(LAST_PHOTO_ZIP_BACKUP_KEY)) || 0;
+          const zipNoteHtml = isZip
+            ? `<div>Фото в архиве: <b>${archive.photosCount} шт.</b> · Период: <b>${escapeHtml(archive.monthKey === 'all' ? 'Все месяцы' : formatMonthYear(archive.monthKey))}</b></div>
+               ${lastZipTs ? `<div class="text-muted" style="font-size: 11px;">Последний ZIP фото: ${escapeHtml(formatDateTimeShort(lastZipTs))}</div>` : ''}`
+            : (archive.kind === 'light'
+              ? `<div>Сотрудников: <b>${archive.employeesCount}</b> · Смен: <b>${archive.shiftsCount}</b> · Заявок: <b>${archive.ordersCount}</b></div>
+                 <div class="text-muted" style="font-size: 11px;">Только текст и цифры — мгновенно и без лимита памяти</div>`
+              : `<div>Сотрудников: <b>${archive.employeesCount}</b> · Смен: <b>${archive.shiftsCount}</b> · Заявок: <b>${archive.ordersCount}</b></div>
+                 <div>Фотографий: <b>${archive.photosCount} шт.</b>${archive.fromMemoryFallback ? ' <span class="text-amber">(часть из памяти)</span>' : ''}</div>`);
+
+          const largeWarn = archive.sizeBytes > 50 * 1024 * 1024
+            ? `<div class="card-amber text-amber" style="font-size: 12px; font-weight: 600; line-height: 1.35;">
+                ⚠ Архив крупный (${escapeHtml(sizeLabel)}): надёжнее выбрать папку или скачать файл напрямую.
+              </div>`
+            : '';
+
+          const fallbackHint = archive.isJsonFallback
+            ? `<div class="text-muted" style="font-size: 11.5px; line-height: 1.35; padding: 0 2px;">
+                В меню «Поделиться» файл передаётся как <b>.json.txt</b>, чтобы его принял Android — при восстановлении приложение читает такой файл без проблем.
+              </div>`
+            : '';
+
+          areaEl.className = 'flex flex-col gap-2.5 text-left';
+          areaEl.removeAttribute('style');
+          areaEl.innerHTML = `
+            <div class="card-soft flex flex-col gap-1.5" style="font-size: 12.5px;">
+              <div class="flex items-center justify-between gap-2">
+                <span class="section-label text-emerald">${isZip ? 'ZIP готов' : 'Копия готова'}</span>
+                <span class="badge badge-blue">${escapeHtml(sizeLabel)}</span>
+              </div>
+              ${zipNoteHtml}
+            </div>
+            ${largeWarn}
+            ${fallbackHint}
+            <div class="flex flex-col gap-2">
+              ${renderCloudBackupActionButtons(archive, isZip)}
+            </div>
+          `;
+        })
+        .catch(err => {
+          if (seq !== cloudBackupBuildSeq) return;
+          console.warn('Ошибка сборки архива:', err);
+          const areaEl = document.getElementById('cloud-backup-build-area');
+          if (areaEl) {
+            areaEl.innerHTML = `<div class="text-rose" style="font-weight: 700;">Не удалось собрать файл: ${escapeHtml((err && err.message) || 'ошибка памяти')}</div>`;
+          }
+        });
+    }
+
+    function openCloudBackupModal(initialMode = null) {
+      flushPendingSave({ silent: true });
       uiState.menuOpen = false;
       if (corruptedBootInfo && corruptedBootInfo.type === 'corrupted') {
         showToast('Сначала восстановите повреждённую базу данных');
@@ -3574,12 +4995,19 @@
         return;
       }
 
+      if (initialMode === 'light' || initialMode === 'zip' || initialMode === 'full') {
+        cloudBackupMode = initialMode;
+      } else {
+        cloudBackupMode = 'light';
+      }
+
       const seq = ++cloudBackupBuildSeq;
       cloudBackupCache = null;
       const rem = getCloudReminderStatus();
+      const curFreq = getCloudReminderFrequency();
 
       openModal(`
-        <div class="flex items-center justify-between" style="margin-bottom: 14px;">
+        <div class="flex items-center justify-between" style="margin-bottom: 12px;">
           <div class="flex items-center gap-2.5 min-w-0">
             <div class="top-menu-icon" style="width: 38px; height: 38px; background: var(--amber-soft); color: var(--amber-text);">
               <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.1" viewBox="0 0 24 24">
@@ -3596,126 +5024,73 @@
           <button type="button" data-action="close-modal" class="icon-btn" style="background: var(--bg-card-soft); width: 32px; height: 32px; font-weight: 700;">✕</button>
         </div>
 
-        <div id="cloud-backup-body" class="card-soft text-center" style="padding: 26px 14px; font-size: 13.5px;">
-          <div class="text-secondary" style="font-weight: 700;">Собираем данные и фото…</div>
-          <div class="text-muted" style="font-size: 12px; margin-top: 4px;">Обычно это занимает 1–2 секунды</div>
+        <div id="cloud-storage-stats" class="card-soft" style="padding: 9px 11px; font-size: 11.5px; margin-bottom: 10px;">
+          <span class="text-muted">Подсчёт занятой памяти…</span>
+        </div>
+
+        <div class="grid grid-cols-3 gap-1.5" style="margin-bottom: 10px;">
+          <button type="button" data-action="cloud-switch-mode" data-mode="light" class="btn-pill ${cloudBackupMode === 'light' ? 'active-dark' : ''}" style="padding: 7px 6px; font-size: 11.5px;">Текст (.json)</button>
+          <button type="button" data-action="cloud-switch-mode" data-mode="zip" class="btn-pill ${cloudBackupMode === 'zip' ? 'active-dark' : ''}" style="padding: 7px 6px; font-size: 11.5px;">Фото (.zip)</button>
+          <button type="button" data-action="cloud-switch-mode" data-mode="full" class="btn-pill ${cloudBackupMode === 'full' ? 'active-dark' : ''}" style="padding: 7px 6px; font-size: 11.5px;">Всё (.json)</button>
+        </div>
+
+        <div id="cloud-backup-mode-content" class="flex flex-col gap-2.5">
+          <div class="card-soft text-center" style="padding: 20px 12px; font-size: 13px;">
+            <div class="text-secondary" style="font-weight: 700;">Подготовка данных…</div>
+          </div>
+        </div>
+
+        <div class="divider" style="margin: 12px 0;"></div>
+
+        <div class="flex flex-col gap-1.5">
+          <label for="cloud-reminder-frequency" class="section-label">Напоминать о выгрузке в облако</label>
+          <select id="cloud-reminder-frequency" data-change="cloud-reminder-frequency" class="input-field">
+            ${getCloudReminderOptionsHtml(curFreq)}
+          </select>
+          <div class="text-muted" style="font-size: 11px; line-height: 1.35;">
+            Если срок вышел, вверху экрана «Смены» появится плашка-напоминание с кнопкой быстрого бэкапа.
+          </div>
         </div>
       `);
 
-      buildBackupArchive()
-        .then(archive => {
-          if (seq !== cloudBackupBuildSeq) return;
-          cloudBackupCache = archive;
-          const bodyEl = document.getElementById('cloud-backup-body');
-          if (!bodyEl) return;
-
-          const sizeLabel = formatFileSize(archive.sizeBytes);
-          const isLarge = archive.sizeBytes > 50 * 1024 * 1024;
-          const curFreq = getCloudReminderFrequency();
-
-          const buttons = [];
-
-          if (archive.canShare) {
-            buttons.push(`
-              <button type="button" data-action="cloud-backup-share" class="cloud-action-btn" style="background: var(--blue); color: #ffffff; box-shadow: 0 8px 18px -6px rgba(37, 99, 235, 0.52);">
-                <span class="cloud-action-icon" style="background: rgba(255, 255, 255, 0.18); color: #ffffff;">
-                  <svg width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.1" viewBox="0 0 24 24">
-                    <path stroke-linecap="round" stroke-linejoin="round" d="M8.684 13.342C8.886 12.938 9 12.482 9 12c0-.482-.114-.938-.316-1.342m0 2.684a3 3 0 110-2.684m0 2.684l6.632 3.316m-6.632-6l6.632-3.316m0 0a3 3 0 105.367-2.684 3 3 0 00-5.367 2.684zm0 9.316a3 3 0 105.368 2.684 3 3 0 00-5.368-2.684z" />
-                  </svg>
-                </span>
-                <span class="min-w-0 flex-1">
-                  <span style="display: block; font-size: 14px; font-weight: 800; line-height: 1.2;">Отправить в облако / Поделиться</span>
-                  <span style="display: block; font-size: 11.5px; opacity: 0.88; margin-top: 2px;">Яндекс Диск, Google Диск, iCloud, Telegram</span>
-                </span>
-              </button>
-            `);
-          }
-
-          if (archive.canSavePicker) {
-            const usePrimaryStyle = !archive.canShare;
-            buttons.push(`
-              <button type="button" data-action="cloud-backup-picker" class="cloud-action-btn" style="background: ${usePrimaryStyle ? 'var(--blue)' : 'var(--emerald)'}; color: #ffffff; box-shadow: 0 8px 18px -6px rgba(5, 150, 105, 0.42);">
-                <span class="cloud-action-icon" style="background: rgba(255, 255, 255, 0.18); color: #ffffff;">
-                  <svg width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.1" viewBox="0 0 24 24">
-                    <path stroke-linecap="round" stroke-linejoin="round" d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2V7z" />
-                  </svg>
-                </span>
-                <span class="min-w-0 flex-1">
-                  <span style="display: block; font-size: 14px; font-weight: 800; line-height: 1.2;">Выбрать папку / флешку / телефон</span>
-                  <span style="display: block; font-size: 11.5px; opacity: 0.88; margin-top: 2px;">Сохранит чистый .json туда, куда укажете</span>
-                </span>
-              </button>
-            `);
-          }
-
-          const downloadIsPrimary = !archive.canShare && !archive.canSavePicker;
-          buttons.push(`
-            <button type="button" data-action="cloud-backup-download" class="cloud-action-btn" style="background: ${downloadIsPrimary ? 'var(--emerald)' : 'var(--bg-card)'}; color: ${downloadIsPrimary ? '#ffffff' : 'var(--text-main)'}; border: ${downloadIsPrimary ? '0' : '1px solid var(--border-main)'};">
-              <span class="cloud-action-icon" style="background: ${downloadIsPrimary ? 'rgba(255,255,255,0.18)' : 'var(--bg-card-soft)'}; color: ${downloadIsPrimary ? '#ffffff' : 'var(--text-secondary)'};">
-                <svg width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.1" viewBox="0 0 24 24">
-                  <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M7 10l5 5 5-5M12 15V3" />
-                </svg>
-              </span>
-              <span class="min-w-0 flex-1">
-                <span style="display: block; font-size: 14px; font-weight: 800; line-height: 1.2;">Скачать файл на устройство (.json)</span>
-                <span style="display: block; font-size: 11.5px; opacity: 0.78; margin-top: 2px;">Сохранить в «Загрузки» / «Файлы»</span>
-              </span>
-            </button>
-          `);
-
-          bodyEl.className = 'flex flex-col gap-3 text-left';
-          bodyEl.removeAttribute('style');
-          bodyEl.innerHTML = `
-            <div class="card-soft flex flex-col gap-1.5" style="font-size: 12.5px;">
-              <div class="flex items-center justify-between gap-2">
-                <span class="section-label text-emerald">Копия готова</span>
-                <span class="badge badge-blue">${escapeHtml(sizeLabel)}</span>
-              </div>
-              <div style="margin-top: 2px;">
-                Сотрудников: <b>${archive.employeesCount}</b> · Смен: <b>${archive.shiftsCount}</b> · Заявок: <b>${archive.ordersCount}</b>
-              </div>
-              <div>
-                Фотографий: <b>${archive.photosCount} шт.</b>${archive.fromMemoryFallback ? ' <span class="text-amber">(часть из памяти)</span>' : ''}
-              </div>
-            </div>
-
-            ${isLarge ? `
-              <div class="card-amber text-amber" style="font-size: 12px; font-weight: 600; line-height: 1.35;">
-                ⚠ Архив крупный (${escapeHtml(sizeLabel)}): при отправке через «Поделиться» телефон может тормозить — надёжнее выбрать папку или скачать файл.
-              </div>
-            ` : ''}
-
-            ${archive.isJsonFallback ? `
-              <div class="text-muted" style="font-size: 11.5px; line-height: 1.35; padding: 0 2px;">
-                В меню «Поделиться» файл передаётся как <b>.json.txt</b>, чтобы его принял Android — при восстановлении приложение читает такой файл без проблем.
-              </div>
-            ` : ''}
-
-            <div class="flex flex-col gap-2">
-              ${buttons.join('')}
-            </div>
-
-            <div class="divider"></div>
-
-            <div class="flex flex-col gap-1.5">
-              <label for="cloud-reminder-frequency" class="section-label">Напоминать о выгрузке в облако</label>
-              <select id="cloud-reminder-frequency" data-change="cloud-reminder-frequency" class="input-field">
-                ${getCloudReminderOptionsHtml(curFreq)}
-              </select>
-              <div class="text-muted" style="font-size: 11px; line-height: 1.35;">
-                Если срок вышел, вверху экрана «Смены» появится плашка-напоминание с кнопкой быстрого бэкапа.
-              </div>
-            </div>
+      getStorageStats().then(stats => {
+        if (seq !== cloudBackupBuildSeq) return;
+        const statsEl = document.getElementById('cloud-storage-stats');
+        if (statsEl) {
+          const browserLine = stats.browserUsage !== null
+            ? ` · Браузер: <b>${escapeHtml(formatFileSize(stats.browserUsage))}</b>`
+            : '';
+          const trashedLine = stats.trashedPhotosCount > 0
+            ? `<div class="text-muted" style="font-size: 10.5px; margin-top: 2px;">В резерве автокопий: ${stats.trashedPhotosCount} шт. (~${escapeHtml(formatFileSize(stats.trashedPhotosBytes))})</div>`
+            : '';
+          const legacyLine = stats.legacyBase64Count > 0
+            ? `<div class="text-muted" style="font-size: 10.5px; margin-top: 2px;">Старых фото в Base64: ${stats.legacyBase64Count} шт. (новые пишутся как компактный JPEG Blob)</div>`
+            : '';
+          statsEl.innerHTML = `
+            <div>Фото: <b>${stats.livePhotosCount} шт.</b> (~${escapeHtml(formatFileSize(stats.livePhotosBytes))})${browserLine}</div>
+            ${trashedLine}
+            ${legacyLine}
           `;
-        })
-        .catch(err => {
-          if (seq !== cloudBackupBuildSeq) return;
-          console.warn('Ошибка сборки архива:', err);
-          const bodyEl = document.getElementById('cloud-backup-body');
-          if (bodyEl) {
-            bodyEl.innerHTML = `<div class="text-rose" style="font-weight: 700;">Не удалось собрать резервную копию</div>`;
-          }
-        });
+        }
+        if (stats.monthsSorted.length > 0 && cloudZipMonthKey === 'all') {
+          cloudZipMonthKey = stats.monthsSorted[0];
+        }
+        refreshCloudBackupContent();
+      }).catch(() => {
+        if (seq !== cloudBackupBuildSeq) return;
+        refreshCloudBackupContent();
+      });
+    }
+
+    function finishCloudBackupExport(msg) {
+      if (cloudBackupCache && cloudBackupCache.kind === 'zip') {
+        safeStorageSetStatus(LAST_PHOTO_ZIP_BACKUP_KEY, String(Date.now()));
+        showToast(msg);
+      } else {
+        markExternalBackupDone(msg);
+      }
+      closeModal();
+      render();
     }
 
     async function shareCloudBackup() {
@@ -3728,9 +5103,11 @@
       shareInFlight = true;
       try {
         await navigator.share({ files: [targetFile] });
-        markExternalBackupDone('Копия отправлена — напоминание сброшено');
-        closeModal();
-        render();
+        finishCloudBackupExport(
+          cloudBackupCache.kind === 'zip'
+            ? `Архив фото отправлен (${cloudBackupCache.photosCount} шт.)`
+            : 'Копия отправлена — напоминание сброшено'
+        );
       } catch (err) {
         if (err && err.name === 'AbortError') {
           showToast('Выгрузка отменена');
@@ -3745,21 +5122,20 @@
 
     async function saveCloudBackupWithPicker() {
       if (!cloudBackupCache || typeof window.showSaveFilePicker !== 'function') return;
-      const { blob, fileName, photosCount } = cloudBackupCache;
+      const { blob, fileName, photosCount, kind } = cloudBackupCache;
+      const pickerTypes = kind === 'zip'
+        ? [{ description: 'Архив фото ZIP', accept: { 'application/zip': ['.zip'] } }]
+        : [{ description: 'Резервная копия JSON', accept: { 'application/json': ['.json'] } }];
       try {
         const handle = await window.showSaveFilePicker({
           suggestedName: fileName,
-          types: [{
-            description: 'Резервная копия JSON',
-            accept: { 'application/json': ['.json'] }
-          }]
+          types: pickerTypes
         });
         const writable = await handle.createWritable();
         await writable.write(blob);
         await writable.close();
-        markExternalBackupDone(`Сохранено: ${handle.name || fileName} (фото: ${photosCount} шт.)`);
-        closeModal();
-        render();
+        const extra = kind === 'light' ? ' (текст)' : ` (фото: ${photosCount} шт.)`;
+        finishCloudBackupExport(`Сохранено: ${handle.name || fileName}${extra}`);
       } catch (err) {
         if (err && err.name === 'AbortError') {
           showToast('Сохранение отменено');
@@ -3772,7 +5148,7 @@
 
     function downloadCloudBackupDirect() {
       if (!cloudBackupCache) return;
-      const { blob, fileName, photosCount, fromMemoryFallback } = cloudBackupCache;
+      const { blob, fileName, photosCount, fromMemoryFallback, kind } = cloudBackupCache;
       try {
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -3783,9 +5159,10 @@
         document.body.removeChild(a);
         setTimeout(() => URL.revokeObjectURL(url), 15000);
         const fallbackNote = fromMemoryFallback ? ' (фото из памяти)' : '';
-        markExternalBackupDone(`Файл сохранён (фото: ${photosCount} шт.)${fallbackNote}`);
-        closeModal();
-        render();
+        const msg = kind === 'light'
+          ? 'Лёгкий файл данных (.json) сохранён'
+          : `Файл сохранён (фото: ${photosCount} шт.)${fallbackNote}`;
+        finishCloudBackupExport(msg);
       } catch (err) {
         console.warn('Ошибка скачивания копии:', err);
         showToast('Не удалось скачать файл');
@@ -3812,6 +5189,7 @@
     }
 
     function openTransferModal() {
+      flushPendingSave({ silent: true });
       uiState.menuOpen = false;
       let totalShifts = 0;
       let totalOrders = 0;
@@ -3873,7 +5251,7 @@
           <div class="card-soft flex flex-col gap-2">
             <div class="section-label text-emerald">2. Загрузить на новый телефон</div>
             <button type="button" data-action="import-backup" class="btn btn-emerald w-full" style="font-size: 13px; padding: 11px;">
-              Загрузить из файла (с фото)
+              Загрузить файл (.json или фото .zip)
             </button>
             <div class="flex gap-2">
               <input id="transfer-code-input" type="text" placeholder="Код SMENY_V1:..." class="input-field flex-1" style="font-size: 12px; padding: 9px 10px; font-family: ui-monospace, monospace;" />
@@ -3882,7 +5260,7 @@
           </div>
 
           <div class="card-indigo flex flex-col gap-2">
-            <div class="section-label text-indigo">Локальная автокопия (внутри браузера)</div>
+            <div class="section-label text-indigo">Локальная автокопия (без дублей фото)</div>
             <div class="text-muted" style="font-size: 11.5px;">${escapeHtml(lastBackupLabel)}</div>
             <select id="auto-backup-frequency" data-change="auto-backup-frequency" class="input-field">
               <option value="off" ${getAutoBackupFrequency() === 'off' ? 'selected' : ''}>Выключено</option>
@@ -3891,7 +5269,7 @@
               <option value="30" ${getAutoBackupFrequency() === '30' ? 'selected' : ''}>Раз в месяц</option>
             </select>
             <div class="text-muted" style="font-size: 11px; line-height: 1.35;">
-              Страхует от случайного удаления внутри приложения, но не заменяет выгрузку в облако.
+              Хранит текст и ссылки на фото (3 последние копии) — экономит ~75% памяти, но не заменяет выгрузку в облако.
             </div>
             <div id="auto-backup-list" class="flex flex-col gap-1.5">
               <div class="text-muted" style="font-size: 11.5px;">Загрузка списка копий...</div>
@@ -3910,8 +5288,11 @@
         }
         container.innerHTML = list.map(snap => {
           const check = validateBackupPayload(snap.payload);
+          const photoCnt = Array.isArray(snap.photoIds)
+            ? snap.photoIds.length
+            : (check.ok ? check.stats.photos : 0);
           const meta = check.ok
-            ? `${check.stats.shifts} смен · ${check.stats.orders} заяв. · ${check.stats.photos} фото`
+            ? `${check.stats.shifts} смен · ${check.stats.orders} заяв. · ${photoCnt} фото`
             : 'Не удалось прочитать';
           const tag = snap.kind === 'safety' ? 'Страховочная' : 'Авто';
           return `
@@ -4704,7 +6085,9 @@
             const ordSalary = calcOrderSalary(ord);
             const ordTotal = calcOrderTotal(ord);
             const typeBadgeClass = ord.type === 'Подключение' ? 'badge-blue' : 'badge-amber';
-            const cachedPhotosCount = (orderPhotosCache[ord.id] || []).length;
+            const cachedPhotosCount = Object.prototype.hasOwnProperty.call(orderPhotosCache, ord.id)
+              ? orderPhotosCache[ord.id].length
+              : (orderPhotoCounts[ord.id] || 0);
 
             return `
               <div class="flex items-center gap-2">
@@ -4729,93 +6112,67 @@
                       <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8" />
                       </svg>
-                      <span>Отправить${cachedPhotosCount > 0 ? ` (${cachedPhotosCount})` : ''}</span>
+                      <span data-share-count-label="${escapeHtml(ord.id)}">Отправить${cachedPhotosCount > 0 ? ` (${cachedPhotosCount})` : ''}</span>
                     </button>
 
-                    <button type="button" data-action="copy-order-report" data-order-id="${escapeHtml(ord.id)}" class="btn btn-soft shrink-0" style="padding: 9px 12px; font-size: 12.5px;" title="Скопировать текст отчёта">
-                      <svg width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-                        <path stroke-linecap="round" stroke-linejoin="round" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" />
-                      </svg>
-                    </button>
+                    ${uiState.isEditingOrders ? `
+                      <button type="button" data-action="delete-order-fast" data-order-id="${escapeHtml(ord.id)}" class="btn btn-rose shrink-0" style="padding: 9px 12px; font-size: 13px;" title="Удалить заявку">
+                        Удалить
+                      </button>
+                    ` : ''}
                   </div>
                 </div>
-
-                ${uiState.isEditingOrders ? `
-                  <button type="button" data-action="delete-order-fast" data-order-id="${escapeHtml(ord.id)}" class="btn btn-rose shrink-0" style="width: 44px; height: 84px; padding: 0;" title="Удалить заявку">
-                    <svg width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
-                      <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
-                    </svg>
-                  </button>
-                ` : ''}
               </div>
             `;
           }).join('');
 
+      const shiftDateObj = shift.date ? new Date(shift.date + 'T00:00:00') : new Date();
+      const weekdayName = isNaN(shiftDateObj.getTime()) ? '' : WEEKDAYS_FULL[shiftDateObj.getDay()];
+
       return `
         <div class="screen animate-screen">
-          <header class="screen-header flex items-center justify-between gap-2">
-            ${renderHistoryBackButton('Смены', 'data-action="nav" data-screen="shifts"')}
-            <h1 class="header-title">Смена</h1>
-            <button type="button" data-action="toggle-edit-orders" class="btn-pill ${uiState.isEditingOrders ? 'active-rose' : ''}">
-              ${uiState.isEditingOrders ? 'Готово' : 'Редактировать'}
-            </button>
-          </header>
-
-          <div class="screen-body">
-            <div class="card card-tight flex items-center justify-between gap-2">
-              <button type="button" data-action="switch-shift" data-target-shift-id="${prevShift ? escapeHtml(prevShift.id) : ''}"
-                class="icon-btn-square" ${prevShift ? '' : 'disabled'} title="Предыдущая смена">
-                <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" viewBox="0 0 24 24">
-                  <path stroke-linecap="round" stroke-linejoin="round" d="M15 19l-7-7 7-7" />
-                </svg>
+          <header class="screen-header">
+            <div class="flex items-center justify-between gap-2" style="margin-bottom: 10px;">
+              ${renderHistoryBackButton('Смены', 'data-action="nav" data-screen="shifts"')}
+              <button type="button" data-action="toggle-edit-orders" class="btn-pill ${uiState.isEditingOrders ? 'active-rose' : ''}">
+                ${uiState.isEditingOrders ? 'Готово' : 'Редактировать'}
               </button>
+            </div>
 
-              <button type="button" data-action="open-shift-date-modal" class="flex-1 flex flex-col items-center justify-center min-w-0" style="padding: 4px 6px; border-radius: 12px;">
-                <div class="inline-flex items-center gap-1.5 text-blue" style="font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.05em;">
-                  <svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
-                    <path stroke-linecap="round" stroke-linejoin="round" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
-                  </svg>
-                  <span>${getWeekdayFull(shift.date)}</span>
-                </div>
-                <div class="text-main truncate" style="font-size: 17px; font-weight: 800; margin-top: 2px;">${formatDateHuman(shift.date)}</div>
-                <div class="text-muted" style="font-size: 11px; margin-top: 2px;">смена ${shiftIdx + 1} из ${sortedShifts.length} · изменить дату</div>
+            <div class="card card-tight flex items-center justify-between" style="padding: 6px; margin-bottom: 10px;">
+              <button type="button" data-action="shift-prev" ${!prevShift ? 'disabled' : ''} class="icon-btn-square" title="Предыдущая смена">‹</button>
+              <button type="button" data-action="open-shift-date-modal" class="flex-1 min-w-0 flex flex-col items-center justify-center" style="padding: 4px 8px; border-radius: 12px;">
+                <span class="truncate" style="font-size: 16px; font-weight: 800; line-height: 1.2;">${formatDateHuman(shift.date)}</span>
+                <span class="text-blue" style="font-size: 11.5px; font-weight: 700; margin-top: 2px;">${weekdayName ? `${weekdayName} · ` : ''}Изменить дату</span>
               </button>
-
-              <button type="button" data-action="switch-shift" data-target-shift-id="${nextShift ? escapeHtml(nextShift.id) : ''}"
-                class="icon-btn-square" ${nextShift ? '' : 'disabled'} title="Следующая смена">
-                <svg width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" viewBox="0 0 24 24">
-                  <path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7" />
-                </svg>
-              </button>
+              <button type="button" data-action="shift-next" ${!nextShift ? 'disabled' : ''} class="icon-btn-square" title="Следующая смена">›</button>
             </div>
 
             <div class="grid grid-cols-2 gap-2.5">
-              <div class="card">
-                <label for="shift-km-input" class="section-label" style="display: block;">Километраж (км)</label>
-                <input id="shift-km-input" type="number" inputmode="numeric" value="${shift.km || ''}" placeholder="0"
-                  data-input="shift-km" class="input-inline" style="font-size: 22px; font-weight: 800; margin-top: 6px;" />
+              <div class="card-emerald flex flex-col justify-between" style="padding: 12px 14px; border-radius: 16px;">
+                <span class="section-label text-emerald" style="font-size: 11px;">Зарплата за смену</span>
+                <span style="font-size: 20px; font-weight: 900; margin-top: 4px;">${formatMoney(totalShiftSalary)} ₽</span>
               </div>
 
-              <div class="card-emerald flex flex-col justify-between">
-                <div style="font-size: 11px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.05em;">ЗП за смену</div>
-                <div style="margin-top: 6px;">
-                  <div style="font-size: 22px; font-weight: 800; line-height: 1.1;">${formatMoney(totalShiftSalary)} ₽</div>
-                  <div style="font-size: 12px; opacity: 0.85; margin-top: 3px;">${pluralizeOrders(orders.length)}</div>
+              <div class="card flex flex-col justify-between" style="padding: 12px 14px; border-radius: 16px;">
+                <label for="shift-km-input" class="section-label" style="font-size: 11px;">Километраж (км)</label>
+                <div class="flex items-baseline justify-between gap-1" style="margin-top: 4px;">
+                  <input id="shift-km-input" type="number" inputmode="decimal" value="${shift.km || ''}" placeholder="0"
+                    data-input="shift-km" class="input-inline" style="font-size: 20px; font-weight: 900; width: 100%;" />
+                  <span class="text-muted shrink-0" style="font-size: 13px; font-weight: 700;">км</span>
                 </div>
               </div>
             </div>
 
-            <div class="section-label" style="padding-top: 4px;">Заявки за день</div>
-
-            <div class="flex flex-col gap-2.5">
-              ${ordersHtml}
-            </div>
-
             ${uiState.isEditingOrders ? `
-              <button type="button" data-action="delete-current-shift" class="btn btn-rose-soft w-full" style="margin-top: 8px;">
-                Удалить всю смену целиком
+              <button type="button" data-action="delete-current-shift" class="btn btn-rose-soft w-full" style="margin-top: 10px; padding: 10px; font-size: 13px;">
+                Удалить эту смену целиком
               </button>
             ` : ''}
+          </header>
+
+          <div class="screen-body screen-body-bottom">
+            ${ordersHtml}
           </div>
 
           <div class="sticky-cta">
@@ -4834,9 +6191,8 @@
       const order = shift?.orders.find(o => o.id === uiState.activeOrderId);
 
       if (!shift || !order) {
-        uiState.screen = 'shifts';
-        updateBottomNavHighlight();
-        return renderShiftsScreen();
+        uiState.screen = 'shift-detail';
+        return renderShiftDetailScreen();
       }
 
       const orderTotal = calcOrderTotal(order);
@@ -4853,7 +6209,7 @@
               return `
                 <div class="photo-tile">
                   <button type="button" data-action="preview-order-photo" data-order-id="${escapeHtml(order.id)}" data-photo-id="${escapeHtml(p.id)}" class="w-full h-full">
-                    <img src="${p.dataUrl}" alt="Фото ${idx + 1}" />
+                    <img src="${getPhotoDisplayUrl(p)}" alt="Фото ${idx + 1}" />
                   </button>
                   <button type="button" data-action="delete-order-photo" data-order-id="${escapeHtml(order.id)}" data-photo-id="${escapeHtml(p.id)}" class="photo-del-btn" title="Удалить фото">✕</button>
                   ${notSaved ? `<span title="Не записано в память браузера" style="position: absolute; bottom: 5px; left: 5px; width: 20px; height: 20px; border-radius: 9999px; background: rgba(217, 119, 6, 0.94); color: #ffffff; font-size: 12px; font-weight: 800; display: flex; align-items: center; justify-content: center;">!</span>` : ''}
@@ -5002,7 +6358,7 @@
             <div class="card">
               <div class="flex items-center justify-between" style="margin-bottom: 10px;">
                 <span class="section-label">Фотоотчёт ${photos.length > 0 ? `(${photos.length})` : ''}</span>
-                ${photos.length > 0 ? `<span class="${hasUnpersisted ? 'text-amber' : 'text-emerald'}" style="font-size: 11px; font-weight: 700;">${hasUnpersisted ? '⚠ Есть несохранённые' : 'Сжато и сохранено'}</span>` : ''}
+                ${photos.length > 0 ? `<span class="${hasUnpersisted ? 'text-amber' : 'text-emerald'}" style="font-size: 11px; font-weight: 700;">${hasUnpersisted ? '⚠ Есть несохранённые' : 'JPEG 1280 · сохранено'}</span>` : ''}
               </div>
 
               <div class="grid grid-cols-2 gap-2">
@@ -5459,27 +6815,21 @@
           const store = getEmployeeStore();
           const shift = store.shifts.find(s => s.id === uiState.activeShiftId);
           if (shift && Array.isArray(shift.orders)) {
-            shift.orders.forEach(ord => {
-              if (!Object.prototype.hasOwnProperty.call(orderPhotosCache, ord.id)) {
-                loadOrderPhotos(ord.id).then(list => {
-                  const badge = Array.from(document.querySelectorAll('[data-photo-badge]'))
-                    .find(el => el.getAttribute('data-photo-badge') === ord.id);
-                  if (badge) {
-                    if (list.length > 0) {
-                      badge.textContent = `📷 ${list.length}`;
-                      badge.classList.remove('hidden');
-                    } else {
-                      badge.classList.add('hidden');
-                    }
-                  }
-                });
-              }
+            preloadShiftPhotos(shift);
+          }
+        } else if (uiState.screen === 'order-detail' && uiState.activeOrderId) {
+          const store = getEmployeeStore();
+          const shift = store.shifts.find(s => s.id === uiState.activeShiftId);
+          const keepIds = new Set([uiState.activeOrderId]);
+          releasePhotoCacheExcept(keepIds);
+          if (!Object.prototype.hasOwnProperty.call(orderPhotosCache, uiState.activeOrderId)) {
+            loadOrderPhotos(uiState.activeOrderId).then(list => {
+              if (list.length > 0 && uiState.screen === 'order-detail') render();
             });
           }
-        } else if (uiState.screen === 'order-detail' && uiState.activeOrderId && !Object.prototype.hasOwnProperty.call(orderPhotosCache, uiState.activeOrderId)) {
-          loadOrderPhotos(uiState.activeOrderId).then(list => {
-            if (list.length > 0 && uiState.screen === 'order-detail') render();
-          });
+        } else {
+          // Вне смен/заявок полностью освобождаем ObjectURL и кэш фото из ОЗУ
+          releasePhotoCacheExcept(new Set());
         }
       } catch (err) {
         console.error('Ошибка отрисовки экрана:', err);
@@ -5570,11 +6920,15 @@
           const targetEmp = appData.employees.find(e => e.id === empId);
           const empStore = appData.dataByEmployee[empId];
           if (empStore && Array.isArray(empStore.shifts)) {
+            const ordIds = [];
             empStore.shifts.forEach(s => {
-              if (Array.isArray(s.orders)) {
-                s.orders.forEach(o => deleteAllPhotosForOrder(o.id));
-              }
+              if (Array.isArray(s.orders)) s.orders.forEach(o => ordIds.push(o.id));
             });
+            if (ordIds.length > 0) {
+              getSnapshotReferencedPhotoIds().then(refIds => {
+                ordIds.forEach(oId => deleteAllPhotosForOrder(oId, refIds));
+              });
+            }
           }
           appData.employees = appData.employees.filter(e => e.id !== empId);
           delete appData.dataByEmployee[empId];
@@ -5626,6 +6980,7 @@
         }
 
         case 'export-excel':
+          flushPendingSave({ silent: true });
           exportToExcel();
           break;
 
@@ -5633,47 +6988,11 @@
           openCloudBackupModal();
           break;
 
-        case 'snooze-cloud-reminder': {
-          const freqDays = Number(getCloudReminderFrequency()) || 7;
-          const snoozeHours = freqDays <= 1 ? 6 : 24;
-          safeStorageSetStatus(CLOUD_REMINDER_SNOOZE_KEY, String(Date.now() + snoozeHours * 3600000));
-          render();
-          showToast(snoozeHours === 6 ? 'Напомним через 6 часов' : 'Напомним завтра');
-          break;
-        }
-
-        case 'cloud-backup-share':
-          shareCloudBackup();
-          break;
-
-        case 'cloud-backup-picker':
-          saveCloudBackupWithPicker();
-          break;
-
-        case 'cloud-backup-download':
-          downloadCloudBackupDirect();
-          break;
-
-        case 'open-transfer-modal':
-          openTransferModal();
-          break;
-
-        case 'copy-transfer-code':
-          try {
-            copyTextToClipboard(encodeTransferCode(appData), true);
-            showToast('Код переноса скопирован');
-          } catch (err) {
-            showToast('Не удалось сформировать код');
-          }
-          break;
-
-        case 'apply-transfer-code': {
-          const rawCode = document.getElementById('transfer-code-input')?.value || '';
-          try {
-            const decoded = decodeTransferCode(rawCode);
-            openRestoreConfirmModal(decoded, 'Загрузить из кода переноса?', 'код переноса');
-          } catch (err) {
-            showToast('Неверный код переноса');
+        case 'cloud-switch-mode': {
+          const nextMode = target.getAttribute('data-mode');
+          if (nextMode === 'light' || nextMode === 'zip' || nextMode === 'full') {
+            cloudBackupMode = nextMode;
+            refreshCloudBackupContent();
           }
           break;
         }
@@ -5791,21 +7110,115 @@
           break;
         }
 
-        case 'switch-shift': {
-          const targetShiftId = target.getAttribute('data-target-shift-id');
-          if (targetShiftId) {
-            uiState.activeShiftId = targetShiftId;
-            uiState.isEditingOrders = false;
-            render();
+        case 'toggle-edit-orders':
+          uiState.isEditingOrders = !uiState.isEditingOrders;
+          render();
+          break;
+
+        case 'shift-prev': {
+          const sortedShifts = getSortedShifts(store);
+          const idx = sortedShifts.findIndex(s => s.id === uiState.activeShiftId);
+          if (idx > 0) {
+            navigateTo('shift-detail', { activeShiftId: sortedShifts[idx - 1].id }, { isBack: true });
+          }
+          break;
+        }
+
+        case 'shift-next': {
+          const sortedShifts = getSortedShifts(store);
+          const idx = sortedShifts.findIndex(s => s.id === uiState.activeShiftId);
+          if (idx >= 0 && idx < sortedShifts.length - 1) {
+            navigateTo('shift-detail', { activeShiftId: sortedShifts[idx + 1].id });
           }
           break;
         }
 
         case 'open-shift-date-modal': {
-          const s = store.shifts.find(item => item.id === uiState.activeShiftId);
-          if (!s) break;
-          uiState.shiftDatePickerMonthKey = (s.date || getTodayISO()).slice(0, 7);
+          const curShift = store.shifts.find(item => item.id === uiState.activeShiftId);
+          uiState.shiftDatePickerMonthKey = (curShift?.date || getTodayISO()).slice(0, 7);
           openShiftDateModal();
+          break;
+        }
+
+        case 'open-transfer-modal':
+          openTransferModal();
+          break;
+
+        case 'snooze-cloud-reminder': {
+          const snoozeUntil = Date.now() + 24 * 60 * 60 * 1000;
+          safeStorageSetStatus(CLOUD_REMINDER_SNOOZE_KEY, String(snoozeUntil));
+          render();
+          showToast('Напоминание отложено на сутки');
+          break;
+        }
+
+        case 'cloud-backup-share':
+          shareCloudBackup();
+          break;
+
+        case 'cloud-backup-picker':
+          saveCloudBackupWithPicker();
+          break;
+
+        case 'cloud-backup-download':
+          downloadCloudBackupDirect();
+          break;
+
+        case 'apply-transfer-code': {
+          const inp = document.getElementById('transfer-code-input');
+          const rawCode = inp ? inp.value : '';
+          try {
+            const parsed = decodeTransferCode(rawCode);
+            openRestoreConfirmModal(parsed, 'Загрузить данные по коду?', 'код переноса');
+          } catch (err) {
+            showToast('Неверный код переноса — проверьте строку');
+          }
+          break;
+        }
+
+        case 'copy-transfer-code':
+          flushPendingSave({ silent: true });
+          try {
+            copyTextToClipboard(encodeTransferCode(appData), true);
+            showToast('Код переноса скопирован');
+          } catch (err) {
+            showToast('Не удалось сформировать код');
+          }
+          break;
+        case 'export-backup':
+          flushPendingSave({ silent: true });
+          exportBackupJson();
+          break;
+
+        case 'restore-auto-backup':
+          listAutoBackups().then(list => {
+            if (!list.length) {
+              showToast('Автоматических копий пока нет');
+              return;
+            }
+            const latest = list[0];
+            openRestoreConfirmModal(
+              latest.payload,
+              'Восстановить автокопию?',
+              `автокопия от ${formatDateTimeShort(latest.createdAt)}`,
+              Array.isArray(latest.photoIds) ? { snapshotPhotoIds: latest.photoIds } : {}
+            );
+          });
+          break;
+
+        case 'restore-auto-backup-item': {
+          const snapId = target.getAttribute('data-snapshot-id');
+          const snap = autoBackupListCache.find(item => item.id === snapId);
+          if (!snap || !snap.payload) {
+            showToast('Копия не найдена');
+            break;
+          }
+          openRestoreConfirmModal(
+            snap.payload,
+            snap.kind === 'safety' ? 'Восстановить страховочную копию?' : 'Восстановить автокопию?',
+            `копия от ${formatDateTimeShort(snap.createdAt)}`,
+            Array.isArray(snap.photoIds) ? { snapshotPhotoIds: snap.photoIds } : {}
+          );
           break;
         }
 
@@ -5837,18 +7250,18 @@
           }
           break;
         }
-
-        case 'toggle-edit-orders':
-          uiState.isEditingOrders = !uiState.isEditingOrders;
-          render();
-          break;
-
-        case 'delete-current-shift': {
-          const s = store.shifts.find(item => item.id === uiState.activeShiftId);
-          if (s && Array.isArray(s.orders)) s.orders.forEach(o => deleteAllPhotosForOrder(o.id));
-          store.shifts = store.shifts.filter(item => item.id !== uiState.activeShiftId);
+        case 'delete-shift-fast': {
+          const shiftId = target.getAttribute('data-shift-id');
+          const s = store.shifts.find(item => item.id === shiftId);
+          if (s && Array.isArray(s.orders) && s.orders.length > 0) {
+            const ordIds = s.orders.map(o => o.id);
+            getSnapshotReferencedPhotoIds().then(refIds => {
+              ordIds.forEach(oId => deleteAllPhotosForOrder(oId, refIds));
+            });
+          }
+          store.shifts = store.shifts.filter(item => item.id !== shiftId);
           const saved = saveAppData();
-          goBackHistory();
+          render();
           if (saved.ok) showToast('Смена удалена');
           break;
         }
@@ -5881,6 +7294,21 @@
           uiState.isOrderAddressOpen = false;
           uiState.isOrderTextOpen = false;
           navigateTo('order-detail', { activeShiftId: s.id, activeOrderId: newOrder.id });
+          break;
+        }
+
+        case 'delete-current-shift': {
+          const s = store.shifts.find(item => item.id === uiState.activeShiftId);
+          if (s && Array.isArray(s.orders) && s.orders.length > 0) {
+            const ordIds = s.orders.map(o => o.id);
+            getSnapshotReferencedPhotoIds().then(refIds => {
+              ordIds.forEach(oId => deleteAllPhotosForOrder(oId, refIds));
+            });
+          }
+          store.shifts = store.shifts.filter(item => item.id !== uiState.activeShiftId);
+          const saved = saveAppData();
+          goBackHistory();
+          if (saved.ok) showToast('Смена удалена');
           break;
         }
 
@@ -6000,6 +7428,7 @@
         }
 
         case 'copy-order-report': {
+          flushPendingSave({ silent: true });
           const s = store.shifts.find(item => item.id === uiState.activeShiftId);
           const ordId = target.getAttribute('data-order-id') || uiState.activeOrderId;
           const o = s?.orders.find(item => item.id === ordId);
@@ -6008,6 +7437,7 @@
         }
 
         case 'share-order-telegram': {
+          flushPendingSave({ silent: true });
           const s = store.shifts.find(item => item.id === uiState.activeShiftId);
           const ordId = target.getAttribute('data-order-id') || uiState.activeOrderId;
           const o = s?.orders.find(item => item.id === ordId);
@@ -6037,7 +7467,7 @@
           photos.forEach((p, i) => {
             try {
               const a = document.createElement('a');
-              a.href = p.dataUrl;
+              a.href = getPhotoDisplayUrl(p);
               a.download = p.fileName || `zayavka_photo_${i + 1}.jpg`;
               document.body.appendChild(a);
               a.click();
@@ -6233,7 +7663,7 @@
         const targetEmp = appData.employees.find(emp => emp.id === renameEmpId);
         if (targetEmp) {
           targetEmp.name = el.value;
-          saveAppData();
+          scheduleDebouncedSave();
         }
         return;
       }
@@ -6242,7 +7672,7 @@
         const s = store.shifts.find(item => item.id === uiState.activeShiftId);
         if (s) {
           s.km = parseFloat(el.value) || 0;
-          saveAppData();
+          scheduleDebouncedSave();
         }
         return;
       }
@@ -6253,7 +7683,7 @@
         const text = el.value;
         if (!text && (!curKind || curKind === 'off')) delete store.scheduleDays[iso];
         else store.scheduleDays[iso] = { kind: curKind || 'off', note: text };
-        saveAppData();
+        scheduleDebouncedSave();
         return;
       }
 
@@ -6263,7 +7693,7 @@
         const o = s?.orders.find(item => item.id === uiState.activeOrderId);
         if (o) {
           o[textField] = el.value;
-          saveAppData();
+          scheduleDebouncedSave();
         }
         return;
       }
@@ -6274,7 +7704,7 @@
         const o = s?.orders.find(item => item.id === uiState.activeOrderId);
         if (o) {
           o[numField] = parseFloat(el.value) || 0;
-          saveAppData();
+          scheduleDebouncedSave();
           const totalEl = document.getElementById('order-total-display');
           const salEl = document.getElementById('order-salary-display');
           if (totalEl) totalEl.textContent = `${formatMoney(calcOrderTotal(o))} ₽`;
@@ -6309,6 +7739,12 @@
         return;
       }
 
+      if (changeType === 'cloud-zip-month') {
+        cloudZipMonthKey = el.value || 'all';
+        refreshCloudBackupContent();
+        return;
+      }
+
       if (changeType === 'auto-backup-frequency') {
         safeStorageSetStatus(AUTO_BACKUP_PREF_KEY, el.value);
         if (el.value !== 'off') {
@@ -6334,8 +7770,8 @@
           let unpersistedCount = 0;
           for (const file of files) {
             try {
-              const dataUrl = await compressImageFile(file);
-              const res = await savePhotoRecord(targetOrderId, dataUrl, file.name || 'photo.jpg');
+              const compressed = await compressImageFile(file);
+              const res = await savePhotoRecord(targetOrderId, compressed, file.name || 'photo.jpg');
               addedCount++;
               if (!res.persisted) unpersistedCount++;
             } catch (err) {
@@ -6358,6 +7794,11 @@
         const file = el.files && el.files[0];
         el.value = '';
         if (!file) return;
+        const lowerName = String(file.name || '').toLowerCase();
+        if (lowerName.endsWith('.zip') || file.type === 'application/zip' || file.type === 'application/x-zip-compressed') {
+          openImportPhotoZipModal(file);
+          return;
+        }
         const reader = new FileReader();
         reader.onload = () => {
           try {
@@ -6377,17 +7818,45 @@
     // =========================================================================
     // 8. ЗАПУСК ПРИЛОЖЕНИЯ И SERVICE WORKER
     // =========================================================================
+    async function syncAppStateFromIDBOnBoot() {
+      const idbRec = await readAppStateFromIDB();
+      if (!idbRec || !idbRec.json || userEditedSinceBoot) return;
+      const lsSavedAt = Number(safeStorageGet(STORAGE_SAVED_AT_KEY)) || 0;
+      const shouldPreferIdb = Boolean(corruptedBootInfo) || (Number(idbRec.savedAt) || 0) > lsSavedAt;
+      if (!shouldPreferIdb) return;
+      try {
+        const parsed = JSON.parse(idbRec.json);
+        const check = validateBackupPayload(parsed);
+        if (!check.ok) return;
+        appData = normalizeAppData(parsed);
+        corruptedBootInfo = null;
+        closeModal();
+        applyTheme();
+        render();
+      } catch (e) {}
+    }
+
     function initApp() {
       requestPersistentStorage();
       applyTheme();
       render();
-      preloadAllOrderPhotos();
-      if (corruptedBootInfo) {
-        openBootRecoveryModal();
-      } else {
-        maybeCreateAutomaticBackup(false);
-      }
+      syncAppStateFromIDBOnBoot().then(() => {
+        if (corruptedBootInfo) {
+          openBootRecoveryModal();
+        } else {
+          maybeCreateAutomaticBackup(false);
+          cleanupOrphanedTrashedPhotos();
+        }
+      });
     }
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        flushPendingSave({ silent: true });
+      }
+    });
+    window.addEventListener('pagehide', () => flushPendingSave({ silent: true }));
+    window.addEventListener('beforeunload', () => flushPendingSave({ silent: true }));
 
     initApp();
 
